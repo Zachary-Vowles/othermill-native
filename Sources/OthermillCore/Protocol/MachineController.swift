@@ -83,6 +83,9 @@ public final class MachineController: @unchecked Sendable {
 
     // Jog resume timer (cancellable — must die on cancel/pause/disconnect)
     private var jogResumeWork: DispatchWorkItem?
+    // Delayed M5 from cancel() — must die on connect/disconnect/new cancel
+    // (review round 2 P0-1: a stale halt could kill a NEW job's spindle)
+    private var haltWork: DispatchWorkItem?
 
     // Callbacks (invoked on the caller/serial thread; hop to main in the UI layer)
     public var onEvent: ((String) -> Void)?
@@ -129,6 +132,10 @@ public final class MachineController: @unchecked Sendable {
 
     @discardableResult
     public func connect() -> Bool {
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = nil
+        lock.unlock()
         guard port.open() else { return false }
         lock.lock()
         flow = FlowController(arch: machine.type.arch)
@@ -154,6 +161,10 @@ public final class MachineController: @unchecked Sendable {
     /// Full halt before the port closes: feedhold + planner flush + raw M5
     /// (out-of-band, never starved by flow control), then drain.
     public func disconnect() {
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = nil
+        lock.unlock()
         guard flagsSnapshot().connected else { port.close(); return }
         port.flushTX()
         sendLineRaw("!\n")
@@ -338,8 +349,11 @@ public final class MachineController: @unchecked Sendable {
             return
         }
         // Modal enforcement (review P0-5): metric + absolute unless the file
-        // declares inch mode; safe postamble always appended.
-        let declaresInches = lines.contains { $0.uppercased().contains("G20") }
+        // declares inch mode — TOKEN-based, not substring (a comment like
+        // "(NOT G20)" must not flip units; round-2 review P0-2)
+        let declaresInches = lines.contains {
+            GCodeParser.tokenize($0.uppercased()).contains { $0.0 == "G" && $0.1 == 20 }
+        }
         var program: [String] = []
         if !declaresInches { program.append("G21 G90") } else { program.append("G90") }
         program += lines
@@ -871,6 +885,10 @@ public final class MachineController: @unchecked Sendable {
     /// The retract is NEVER sent on safety trips or unhomed machines.
     public func cancel(retractZ: Bool = true, reason: CoreError = .estopActive) {
         cancelJogResumeTimer()
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = nil
+        lock.unlock()
         // 1. flush the TX buffer BEFORE writing halt bytes — a TCIOFLUSH-style
         // wipe after `!` would discard the feedhold itself (review P0-1.1)
         port.flushTX()
@@ -883,16 +901,24 @@ public final class MachineController: @unchecked Sendable {
         }
         // 3. spindle off RAW after a beat — the delay runs on a halt queue,
         // NEVER on the serial read thread (usleep there starves telemetry,
-        // review P0-3); M5 must never sit in a flow-controlled queue
+        // review P0-3); the work item is cancellable so a stale halt can never
+        // kill the spindle of a subsequent job (round-2 review P0-1)
         let haltedPort = port
         let haltedMachine = machine
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+        let halt = DispatchWorkItem { [weak self] in
+            guard let self, self.isConnected else { return }   // skip if gone
             haltedPort.write(Array("M5\n".utf8))
             if haltedMachine.type == .avrFTDI {
-                // resync the AVR window after the flush (review P0-2)
+                // resync the AVR window after the flush
                 haltedPort.write(Array("{\"rx\":\"\"}\r".utf8))
             }
+            _ = self.lock.withLock { self.haltWork = nil }
         }
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = halt
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15, execute: halt)
         // 4. RX-only flush (never TCIOFLUSH now that halt bytes are gone) +
         // host-side cleanup; dangling completions fail fast
         port.flushRX()
@@ -1070,10 +1096,12 @@ public final class MachineController: @unchecked Sendable {
         lines.append("M5")                                        // never probe with a spinning tool
         lines.append(String(format: "G53 G0 Z%.3f", startZ))       // setup rapid to probe height
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
+        // retract clamped to Z travel (round-2 review P1-4)
+        let retract = min(2.0, max(0.5, lims.max.z - startZ))
         let v1 = machine.type == .avrFTDI
         lines.append(contentsOf: templates.probeCycleFinish(
             v1ReprobeRetract: nil,        // V1: skip the slow second probe (no dual-probe race)
-            retract: 2,
+            retract: retract,
             axis: "z"
         ))
         lines.append("G90")                                       // ALWAYS restore absolute mode

@@ -207,6 +207,11 @@ public final class PosixSerialPort: @unchecked Sendable {
 
             while !remaining.isEmpty {
                 if DispatchTime.now() > deadline { return }
+                // short-circuit if the port closed while we were retrying
+                stateLock.lock()
+                let gone = closed || fd != f
+                stateLock.unlock()
+                if gone { return }
                 let n = remaining.withContiguousStorageIfAvailable { ptr -> Int in
                     Darwin.write(f, ptr.baseAddress, ptr.count)
                 } ?? -1

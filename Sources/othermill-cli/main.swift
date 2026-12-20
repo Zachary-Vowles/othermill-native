@@ -127,13 +127,14 @@ case "monitor":
     let c = makeController(machine)
     guard connectAndWaitInit(c) else { print("failed to open serial port"); exit(1) }
     print("monitoring — Ctrl-C to exit")
+    signal(SIGINT, SIG_IGN)
     let sigintSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     sigintSrc.setEventHandler {
         c.disconnect()
         exit(0)
     }
+    activeSignalSource = sigintSrc   // retained for process lifetime (P2-1)
     sigintSrc.resume()
-    signal(SIGINT, SIG_IGN)
     dispatchMain()
 
 case "jog":

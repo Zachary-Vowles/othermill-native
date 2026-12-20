@@ -177,10 +177,18 @@ public enum GCodeParser {
             if m == 2 || m == 3, got {
                 // Arc (IJ center form, XY plane): chord-approximate so sweeping
                 // collisions are visible. start == end ⇒ full 360° sweep.
+                // Degenerate arcs (no I/J, or zero radius) are REJECTED rather
+                // than silently downgraded to a straight cut (round-2 P1-2).
+                let hasIJ = words.contains { $0.0 == "I" } || words.contains { $0.0 == "J" }
                 let i = words.first { $0.0 == "I" }?.1 ?? 0
                 let j = words.first { $0.0 == "J" }?.1 ?? 0
                 let center = SIMD3<Double>(pos.x + scale(i), pos.y + scale(j), pos.z)
                 let r = simd_length(SIMD2<Double>(pos.x - center.x, pos.y - center.y))
+                guard hasIJ, r > 0.01 else {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "degenerate arc (G2/G3 without a usable I/J radius)"))
+                    continue
+                }
                 if r > 0.01 {
                     let start = SIMD2<Double>(pos.x, pos.y)
                     let end = SIMD2<Double>(target.x, target.y)

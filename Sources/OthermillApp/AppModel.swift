@@ -549,6 +549,7 @@ final class AppModel: ObservableObject {
                                (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: newest, encoding: .utf8) {
                                 self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
+                                try? fm.removeItem(at: runDir)   // no temp-dir accumulation
                             }
                         }
                     }
