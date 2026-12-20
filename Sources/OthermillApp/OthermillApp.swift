@@ -22,8 +22,28 @@ struct OthermillApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Quitting mid-cut must halt the machine first (review P0-3.4).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.connected else { return .terminateNow }
+        if model.streaming || model.spindleRunning || model.probing {
+            let alert = NSAlert()
+            alert.messageText = "A job appears to be active."
+            alert.informativeText = "Quit anyway? The spindle will be stopped and the planner flushed before exit."
+            alert.addButton(withTitle: "Stop Machine & Quit")
+            alert.addButton(withTitle: "Cancel")
+            alert.alertStyle = .warning
+            let response = alert.runModal()
+            if response == .alertSecondButtonReturn { return .terminateCancel }
+        }
+        model.cancelStream()
+        model.disconnect()
+        return .terminateNow
     }
 }

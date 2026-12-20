@@ -34,8 +34,12 @@ struct ContentView: View {
         }
         .frame(minWidth: 1180, minHeight: 720)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            // window lost focus mid-hold → halt immediately (review P0-3)
+            // window lost focus while HOLDING a continuous jog → halt (P0-2).
+            // Gated on an active jog: never flush a running cut on Cmd+Tab.
             model.stopJog()
+        }
+        .onAppear {
+            (NSApp.delegate as? AppDelegate)?.model = model
         }
     }
 
@@ -73,9 +77,10 @@ struct ContentView: View {
 
             HStack(spacing: 8) {
                 statusPill(
-                    title: model.flags.interlock ? "Cover Open" : "Cover Closed",
+                    title: model.flags.interlock ? "Cover Open"
+                        : (model.connected && !model.coverTelemetryAvailable ? "Cover: N/A" : "Cover Closed"),
                     systemImage: model.flags.interlock ? "lock.open.fill" : "lock.fill",
-                    ok: model.connected && !model.flags.interlock,
+                    ok: model.connected && !model.flags.interlock && model.coverTelemetryAvailable,
                     warn: model.flags.interlock
                 )
                 statusPill(
@@ -198,7 +203,7 @@ struct ContentView: View {
                 Spacer()
                 Button("Zero XY") { model.zeroXY() }
                     .buttonStyle(.bordered).controlSize(.mini)
-                    .disabled(!model.connected)
+                    .disabled(!model.connected || !model.flags.idle)
             }
 
             droAxisRow(axis: "X", wpos: model.status.pos.x, mpos: model.status.mpos.x) { model.zeroAxis("x") }
@@ -234,7 +239,7 @@ struct ContentView: View {
 
             Button("Zero", action: onZero)
                 .buttonStyle(.bordered).controlSize(.mini)
-                .disabled(!model.connected)
+                .disabled(!model.connected || !model.flags.idle)
         }
     }
 
@@ -322,13 +327,13 @@ struct ContentView: View {
                 HStack(spacing: 20) {
                     // XY Pad
                     VStack(spacing: 6) {
-                        MomentaryJogButton(label: "Y+", icon: "chevron.up", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                            model.continuousJogMode ? model.jogTowardLimit(axis: "y", positive: true) : model.jog(axis: "y", direction: 1)
+                        MomentaryJogButton(label: "Y+", icon: "chevron.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "y", positive: true)).1 : model.jog(axis: "y", direction: 1)
                         } onRelease: { model.stopJog() }
 
                         HStack(spacing: 6) {
-                            MomentaryJogButton(label: "X−", icon: "chevron.left", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                                model.continuousJogMode ? model.jogTowardLimit(axis: "x", positive: false) : model.jog(axis: "x", direction: -1)
+                            MomentaryJogButton(label: "X−", icon: "chevron.left", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                                model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "x", positive: false)).1 : model.jog(axis: "x", direction: -1)
                             } onRelease: { model.stopJog() }
 
                             Circle()
@@ -336,13 +341,13 @@ struct ContentView: View {
                                 .frame(width: 44, height: 44)
                                 .overlay(Text("XY").font(.caption2.bold()).foregroundStyle(.secondary))
 
-                            MomentaryJogButton(label: "X+", icon: "chevron.right", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                                model.continuousJogMode ? model.jogTowardLimit(axis: "x", positive: true) : model.jog(axis: "x", direction: 1)
+                            MomentaryJogButton(label: "X+", icon: "chevron.right", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                                model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "x", positive: true)).1 : model.jog(axis: "x", direction: 1)
                             } onRelease: { model.stopJog() }
                         }
 
-                        MomentaryJogButton(label: "Y−", icon: "chevron.down", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                            model.continuousJogMode ? model.jogTowardLimit(axis: "y", positive: false) : model.jog(axis: "y", direction: -1)
+                        MomentaryJogButton(label: "Y−", icon: "chevron.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "y", positive: false)).1 : model.jog(axis: "y", direction: -1)
                         } onRelease: { model.stopJog() }
                     }
 
@@ -351,12 +356,12 @@ struct ContentView: View {
                     // Z Column
                     VStack(spacing: 10) {
                         Text("Z Height").font(.caption2.bold()).foregroundStyle(.secondary)
-                        MomentaryJogButton(label: "Z+", icon: "arrow.up", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                            model.continuousJogMode ? model.jogTowardLimit(axis: "z", positive: true) : model.jog(axis: "z", direction: 1)
+                        MomentaryJogButton(label: "Z+", icon: "arrow.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "z", positive: true)).1 : model.jog(axis: "z", direction: 1)
                         } onRelease: { model.stopJog() }
 
-                        MomentaryJogButton(label: "Z−", icon: "arrow.down", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
-                            model.continuousJogMode ? model.jogTowardLimit(axis: "z", positive: false) : model.jog(axis: "z", direction: -1)
+                        MomentaryJogButton(label: "Z−", icon: "arrow.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "z", positive: false)).1 : model.jog(axis: "z", direction: -1)
                         } onRelease: { model.stopJog() }
                     }
                 }
@@ -617,6 +622,26 @@ struct MomentaryJogButton: View {
                     if continuous { onRelease() }
                 }
         )
+        // Gesture-cancel safety nets: SwiftUI has no onCancelled, so any view
+        // teardown or mid-hold state change must halt the axis (review P0-8)
+        .onChange(of: enabled) { nowEnabled in
+            if isPressing && !nowEnabled {
+                isPressing = false
+                if continuous { onRelease() }
+            }
+        }
+        .onChange(of: continuous) { _ in
+            if isPressing && !continuous {
+                isPressing = false
+                onRelease()
+            }
+        }
+        .onDisappear {
+            if isPressing {
+                isPressing = false
+                if continuous { onRelease() }
+            }
+        }
     }
 }
 
@@ -637,6 +662,12 @@ struct GCodeOpenView: View {
                     panel.allowedContentTypes = [.plainText, .data]
                     panel.canChooseDirectories = false
                     if panel.runModal() == .OK, let u = panel.url {
+                        let values = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                        let size = values?.fileSize ?? 0
+                        guard values?.isRegularFile == true, size < 50_000_000 else {
+                            text = ""; url = nil
+                            return
+                        }
                         url = u
                         text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
                     }

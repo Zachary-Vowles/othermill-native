@@ -65,12 +65,25 @@ func makeController(_ machine: DiscoveredMachine) -> MachineController {
 }
 
 /// Connects and blocks until the init handshake completes (no arbitrary sleeps).
+/// Registers the listener BEFORE connecting (no init race) and honors the
+/// timeout (review P1-7).
 func connectAndWaitInit(_ c: MachineController, timeout: Double = 15) -> Bool {
     let done = DispatchSemaphore(value: 0)
-    guard c.connect() else { return false }
     c.onEventOncePublic("initialized") { done.signal() }
-    _ = done.wait(timeout: .now() + timeout)
-    return true
+    guard c.connect() else { return false }
+    return done.wait(timeout: .now() + timeout) == .success
+}
+
+/// Safe-halt on Ctrl-C for any motion/spindle subcommand.
+func installSignalHalt(_ c: MachineController) {
+    let src = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    src.setEventHandler {
+        c.cancel(retractZ: false)
+        c.disconnect()
+        exit(130)
+    }
+    src.resume()
+    signal(SIGINT, SIG_IGN)
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -121,7 +134,6 @@ case "monitor":
 case "jog":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
     let axis = (arg("--axis") ?? "x").lowercased()
     guard ["x", "y", "z"].contains(axis) else { print("axis must be x, y or z"); exit(1) }
     let delta = Double(arg("--delta") ?? "1.0") ?? 1.0
@@ -150,9 +162,9 @@ case "jog":
 case "home":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
     DispatchQueue.global().async {
-        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
+        guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
+        installSignalHalt(c)
         print("homing…")
         do {
             try c.home {
@@ -171,12 +183,17 @@ case "home":
 case "probe":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
-    let start = Double(arg("--start") ?? "-5") ?? -5
-    let dist = Double(arg("--dist") ?? "-100") ?? -100
-    let speed = Double(arg("--speed") ?? "100") ?? 100
+    let startZRaw = arg("--start") ?? "-5"
+    let distRaw = arg("--dist") ?? "-100"
+    let speedRaw = arg("--speed") ?? "100"
+    guard let start = Double(startZRaw), start.isFinite,
+          let dist = Double(distRaw), dist.isFinite,
+          let speed = Double(speedRaw), speed.isFinite else {
+        print("probe parameters must be finite numbers"); exit(1)
+    }
     DispatchQueue.global().async {
-        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
+        guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
+        installSignalHalt(c)
         print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
         c.probeZ(startZ: start, distance: dist, speed: speed) { result in
             switch result {
@@ -193,8 +210,10 @@ case "probe":
 case "spindle":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
     let what = args.count > 1 ? args[1] : "off"
+    if let rpm = Int(what), rpm <= 0 || rpm > 100000 {
+        print("rpm must be 1…100000"); exit(1)
+    }
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         if let rpm = Int(what) {
@@ -222,6 +241,9 @@ case "send":
     let c = makeController(machine)
     guard c.connect() else { print("failed to open serial port"); exit(1) }
     guard let line = arg("--line") else { print("need --line"); exit(1) }
+    if line.contains("{") || line.contains("}") {
+        print("send is for single G-code lines — JSON control is blocked"); exit(1)
+    }
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         c.runProgram([line]) { result in

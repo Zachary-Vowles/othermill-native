@@ -29,6 +29,10 @@ public enum Axis: String, Sendable, CaseIterable {
 
 /// High-level machine controller — clean-room reimplementation of the
 /// OTinyG / OTinyGWriter / OMachineState trio (protocol spec §§4–7).
+///
+/// Locking discipline: `lock` guards all mutable state. Public methods take a
+/// snapshot under the lock, act, then mutate under the lock again. No method
+/// that acquires `lock` is ever called while it is held.
 public final class MachineController: @unchecked Sendable {
 
     public let machine: DiscoveredMachine
@@ -37,20 +41,24 @@ public final class MachineController: @unchecked Sendable {
     private var flow: FlowController
     private let lock = NSLock()
 
-    // State (guarded by `lock` unless noted)
-    public private(set) var flags = MachineFlags()      // read via flagsSnapshot / updateFlags
+    // State (guarded by `lock`)
+    public private(set) var flags = MachineFlags()
     public private(set) var status = StatusReport()
     public private(set) var limits = MachineLimits()
     public private(set) var limitsValid = false          // tn/tm parsed from the machine
     public private(set) var firmwareVersion: Double = 0
+    public private(set) var identityConfirmed = false    // valid fb seen before mutating init
+    public private(set) var initFailed = false
+    public private(set) var safetyTelemetrySeen = false  // sr carried ilck/safe/estp
     public private(set) var toolOffset: Double?
     public private(set) var cachedToolUUID: String?
     private var estopWasActive = false
+    private var seenLimitAxes: Set<String> = []
 
-    // Init handshake: counts queued init lines; initializing clears when all
-    // responses arrived (or after a safety timeout — see machineInit).
+    // Init handshake
     private var pendingInitLines = 0
     private var initDeadline: DispatchWorkItem?
+    private var queuedSettingsLines = false
 
     // Streaming
     private var queue: [(String, LineType)] = []
@@ -61,11 +69,15 @@ public final class MachineController: @unchecked Sendable {
     private var totalStreamLines = 0
     private var sentStreamLines = 0
     private var pumpScheduled = false
+    private var lastQRRequest = Date.distantPast
 
     private var probeCompletion: ((Result<MachinePosition, Error>) -> Void)?
     private var probeTarget = MachinePosition()
     private var configReadCount = 0
     private var configReadCompletion: (() -> Void)?
+
+    // Jog resume timer (cancellable — must die on cancel/pause/disconnect)
+    private var jogResumeWork: DispatchWorkItem?
 
     // Callbacks (invoked on the caller/serial thread; hop to main in the UI layer)
     public var onEvent: ((String) -> Void)?
@@ -84,6 +96,7 @@ public final class MachineController: @unchecked Sendable {
         port.onError = { [weak self] msg in self?.log(msg, received: false) }
         port.onDisconnected = { [weak self] reason in
             guard let self else { return }
+            self.failAllPending(reason: .machineNotConnected)
             self.lock.lock()
             self.flags.connected = false
             self.flags.idle = true
@@ -117,7 +130,11 @@ public final class MachineController: @unchecked Sendable {
         flags = MachineFlags()
         status = StatusReport()
         limitsValid = false
+        seenLimitAxes.removeAll()
         pendingInitLines = 0
+        identityConfirmed = false
+        initFailed = false
+        safetyTelemetrySeen = false
         lock.unlock()
         updateFlags { $0.connected = true }
         log("Opening connection to \(machine.type.label) device", received: false)
@@ -128,15 +145,20 @@ public final class MachineController: @unchecked Sendable {
         return true
     }
 
+    /// Full halt before the port closes: feedhold + planner flush + raw M5
+    /// (out-of-band, never starved by flow control), then drain.
     public func disconnect() {
-        // Best effort: stop the spindle and hold before closing so the mill is
-        // never left running with the host gone (§P2 review note).
-        if flagsSnapshot().connected {
-            sendLineRaw("!\n")        // feedhold anything in flight
-            sendLineRaw("M5\n")       // spindle off
-            port.drain()
+        guard flagsSnapshot().connected else { port.close(); return }
+        sendLineRaw("!\n")
+        if machine.type == .avrFTDI {
+            sendLineRaw("{\"qf\":\"\"}\n")
+        } else {
+            sendLineRaw("%\n")
         }
+        sendLineRaw("M5\n")
+        port.drain()
         streaming = false
+        failAllPending(reason: .machineNotConnected)
         port.close()
         lock.withLock {
             flags.connected = false
@@ -156,16 +178,51 @@ public final class MachineController: @unchecked Sendable {
         log(line, received: false)
     }
 
-    /// machineInit (§4.3): render MachineInit.nc and enqueue with priority.
+    /// machineInit (§4.3), identity-gated: phase 1 sends a read-only
+    /// `{"sys":null}` and waits for a firmware build (`fb`) before any
+    /// mutating command reaches the device (review P1-8). Non-TinyG devices
+    /// fail init and stay locked out instead of receiving configuration writes.
     public func machineInit() {
         updateFlags { $0.initializing = true; $0.idle = true }
-        let g2 = machine.type == .armOpenMoko
+
+        // Phase 1: read-only identity interrogation
+        lock.lock()
+        pendingInitLines = 1
+        lock.unlock()
+        enqueue([("{\"sys\":null}", .request)])
+
+        // Identity timeout: a device that never reports `fb` is not a mill.
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let confirmed = self.lock.withLock { self.identityConfirmed }
+            guard !confirmed else { return }
+            self.lock.withLock {
+                self.pendingInitLines = 0
+                self.initFailed = true
+            }
+            self.log("init failed: no firmware identity (fb) — refusing to configure", received: false)
+            self.finishInitialization(failed: true)
+        }
+        lock.lock()
+        initDeadline?.cancel()
+        initDeadline = deadline
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: deadline)
+    }
+
+    /// Phase 2 — the full configuration cascade, only after identity is proven.
+    private func runConfigurationCascade() {
+        // Both ARM types run g2core-family firmware with safety telemetry, so
+        // the g2 template branch applies to types 2 AND 3 (review P0-4).
+        let g2 = machine.type != .avrFTDI
         var initLines = templates.machineInit(g2: g2)
+        initLines.append("{\"qv\":1}")            // queue reports → planner credits
         initLines += templates.refreshStatus
         initLines += templates.requestSettings
 
         lock.lock()
         pendingInitLines = initLines.count
+        queuedSettingsLines = true
         lock.unlock()
 
         // Safety timeout: never leave the UI locked out if a response is lost.
@@ -175,7 +232,7 @@ public final class MachineController: @unchecked Sendable {
             if still {
                 self.lock.withLock { self.pendingInitLines = 0 }
                 self.log("init timeout — continuing", received: false)
-                self.finishInitialization()
+                self.finishInitialization(failed: false)
             }
         }
         lock.lock()
@@ -193,19 +250,66 @@ public final class MachineController: @unchecked Sendable {
         }
     }
 
-    private func finishInitialization() {
+    private func finishInitialization(failed: Bool) {
         initDeadline?.cancel()
         initDeadline = nil
-        updateFlags { $0.initializing = false }
-        event("initialized")
-        fireOnce("initialized")
+        updateFlags {
+            $0.initializing = false
+            if failed { $0.idle = true }
+        }
+        lock.lock()
+        let settingsDone = queuedSettingsLines
+        let completion = configReadCompletion
+        configReadCompletion = nil
+        queuedSettingsLines = false
+        lock.unlock()
+        if !failed {
+            event("initialized")
+            fireOnce("initialized")
+        }
+        if settingsDone, let completion {
+            DispatchQueue.global().async { completion() }
+        }
+    }
+
+    /// Fails every pending completion (stream/probe/settings) — used on
+    /// disconnect, estop flush, and safety trips (review P0-3.5).
+    private func failAllPending(reason: CoreError) {
+        lock.lock()
+        let wd = streamIdleWatchdog
+        streamIdleWatchdog = nil
+        let streamDone = pendingStreamCompletion
+        pendingStreamCompletion = nil
+        let streamNow = streamFinished
+        streamFinished = nil
+        let probeDone = probeCompletion
+        probeCompletion = nil
+        let jogResume = jogResumeWork
+        jogResumeWork = nil
+        lock.unlock()
+        wd?.cancel()
+        jogResume?.cancel()
+        if let streamDone { streamDone(.failure(reason)) }
+        if let streamNow { streamNow(.failure(reason)) }
+        if let probeDone { probeDone(.failure(reason)) }
     }
 
     // MARK: - Queue / streaming (§5.3)
 
     public func enqueue(_ lines: [(String, LineType)]) {
+        // AVR hard guard: a line longer than the RX buffer can never be
+        // admitted and would deadlock the queue (review P0-7.1).
+        var filtered: [(String, LineType)] = []
+        for (line, type) in lines {
+            if machine.type == .avrFTDI, type != .comment, line.utf8.count + 1 > 254 {
+                log("dropped: line exceeds AVR 254-byte RX buffer (\(line.utf8.count) bytes)", received: false)
+                continue
+            }
+            filtered.append((line, type))
+        }
+        guard !filtered.isEmpty else { return }
         lock.lock()
-        queue.append(contentsOf: lines)
+        queue.append(contentsOf: filtered)
         lock.unlock()
         pump()
     }
@@ -222,38 +326,43 @@ public final class MachineController: @unchecked Sendable {
             completion?(.failure(CoreError.unsupported("job already streaming")))
             return
         }
+        // Modal enforcement (review P0-5): metric + absolute unless the file
+        // declares inch mode; safe postamble always appended.
+        let declaresInches = lines.contains { $0.uppercased().contains("G20") }
+        var program: [String] = []
+        if !declaresInches { program.append("G21 G90") } else { program.append("G90") }
+        program += lines
+        program.append("M5")   // never leave the spindle spinning after a job
+        program.append("G90")
+        program.append("G21")
+
         streaming = true
         streamFinished = completion
-        totalStreamLines = lines.count
+        totalStreamLines = program.count
         sentStreamLines = 0
         flow.killFlag = false
-        queue.append(contentsOf: lines.map { ($0, Self.classify($0)) })
+        queue.append(contentsOf: program.map { ($0, Self.classify($0)) })
         lock.unlock()
-        onStreamProgress?(0, lines.count)
+        onStreamProgress?(0, program.count)
         pump()
     }
 
     /// Classify a gcode line (comment vs motion vs other) per §5.3.
-    /// Token-aware: `G10`, `G28.2`, `G38.2` are NOT motion; `G53 G0 Z0` is;
-    /// modal lines (bare `X10 Y20`) inherit the last motion mode.
+    /// Token-aware and trap-safe: `G10`, `G28.2`, `G38.2` are NOT motion;
+    /// `G53 G0 Z0` is; modal lines (bare `X10 Y20`) count as motion.
     public static func classify(_ line: String) -> LineType {
         let t = line.trimmingCharacters(in: .whitespaces)
         if t.isEmpty || t.hasPrefix("(") || t.hasPrefix(";") || t == "%" {
             return .comment
         }
         let words = GCodeParser.tokenize(t.uppercased())
-        // any motion-mode G word wins (G53 G0 / G91 G0 are motion); a non-motion
-        // G word alone (G10, G28.2, G38.2) is gcode
         var sawG = false
         for (letter, value) in words {
             guard letter == "G" else { continue }
-            sawG = true
-            if [0, 1, 2, 3].contains(Int(value)) { return .motion }
+            sawG = true   // fractional G words (G28.2, G38.2) count as G
+            if let g = Int(exactly: value), [0, 1, 2, 3].contains(g) { return .motion }
         }
         if sawG { return .gcode }
-        // modal continuation: axis words only → treat as motion when a motion
-        // mode is plausible (conservatively .gcode for credit accounting is
-        // unsafe, so modal axis-only lines count as motion)
         if words.contains(where: { "XYZ".contains($0.0) }) {
             return .motion
         }
@@ -262,12 +371,9 @@ public final class MachineController: @unchecked Sendable {
 
     /// True when a status code should abort a stream (alarm/fatal classes).
     private static func isStreamFatal(_ code: Int) -> Bool {
-        // 0 OK · 3 NOOP (suppressed w/ msg) · 4 COMPLETE · 5 TERMINATE · 6 RESET
         switch code {
-        case 0, 3, 4, 5, 6: return false
-        // 1 EAGAIN & 2 EAGAIN-ish transient flow states are retried upstream
-        case 1, 2: return false
-        default: return code >= 9   // 9+ = file/buffer/alarm/internal classes
+        case 0, 1, 2, 3, 4, 5, 6: return false
+        default: return code >= 9
         }
     }
 
@@ -286,15 +392,15 @@ public final class MachineController: @unchecked Sendable {
                 let wasStreaming = streaming
                 let finished = streamFinished
                 if wasStreaming && queue.isEmpty {
-                    // Wait for the planner to drain: completion moves to an
-                    // idle watchdog instead of firing on host-queue drain.
                     streaming = false
                     streamFinished = nil
-                    if finished != nil {
-                        scheduleStreamIdleCompletion(finished)
-                    }
                 }
                 lock.unlock()
+                // completed OUTSIDE the lock (review P0-1: scheduleStreamIdle
+                // acquires lock; calling it while held deadlocks on drain)
+                if wasStreaming, finished != nil {
+                    scheduleStreamIdleCompletion(finished)
+                }
                 return
             }
             let (line, type) = queue[0]
@@ -315,8 +421,16 @@ public final class MachineController: @unchecked Sendable {
                 lock.unlock()
                 log(line, received: false)
             } else {
-                schedulePumpRetry()
-                lock.unlock()
+                // blocked: ARM planner full → poll qr instead of blind waiting
+                if machine.type != .avrFTDI, type == .motion || type == .gcode,
+                   Date().timeIntervalSince(lastQRRequest) > 0.4 {
+                    lastQRRequest = Date()
+                    lock.unlock()
+                    sendInit("qr")
+                } else {
+                    schedulePumpRetry()
+                    lock.unlock()
+                }
                 return
             }
         }
@@ -337,17 +451,16 @@ public final class MachineController: @unchecked Sendable {
 
     /// Complete a finished stream only once the firmware reports idle.
     /// The watchdog is a 45 s fallback (e.g. periodic reports disabled).
+    /// MUST be called with `lock` NOT held (review P0-1).
     private func scheduleStreamIdleCompletion(_ finished: ((Result<Void, Error>) -> Void)?) {
         guard let finished else { return }
         lock.lock()
         pendingStreamCompletion = finished
-        lock.unlock()
         let deadline = DispatchWorkItem { [weak self] in
             if let owned = self?.claimStreamIdleCompletion() {
                 owned(.success(()))
             }
         }
-        lock.lock()
         streamIdleWatchdog?.cancel()
         streamIdleWatchdog = deadline
         lock.unlock()
@@ -445,20 +558,27 @@ public final class MachineController: @unchecked Sendable {
         if let sr = J.object(r, "sr") { processStatusResponse(sr) }
         // msg + code 3 → suppress (spec §3.2)
         if J.string(r, "msg") != nil && code == 3 { code = 0 }
-        // sys → firmware version
+        // sys → firmware version + identity
         if let sys = J.object(r, "sys"), let fb = J.number(sys, "fb") {
+            let wasConfirmed = lock.withLock { identityConfirmed }
             lock.lock()
             firmwareVersion = fb
+            identityConfirmed = true
             lock.unlock()
+            if !wasConfirmed {
+                log("firmware identity: fb \(fb)", received: true)
+                // Phase 2: now safe to send the mutating configuration cascade
+                DispatchQueue.global().async { [weak self] in self?.runConfigurationCascade() }
+            }
         }
         // axis config → soft limits (g2core: "tn" travel-min / "tm" travel-max)
         readAxisConfig(r, axisKey: "x")
         readAxisConfig(r, axisKey: "y")
         readAxisConfig(r, axisKey: "z")
         // AVR free-RX readback
-        if let rx = J.number(r, "rx") {
+        if let rx = J.number(r, "rx"), let rxi = J.int(r, "rx", in: 0...4096) {
             lock.lock()
-            flow.processRXReport(Int(rx))
+            flow.processRXReport(rxi)
             lock.unlock()
             pump = true
         }
@@ -468,11 +588,12 @@ public final class MachineController: @unchecked Sendable {
             toolOffset = c
             lock.unlock()
         }
-        // jid → cached job id (4 words)
+        // jid → cached job id (4 words, trap-safe)
         if r.keys.contains(where: { $0.hasPrefix("jid") }) {
             let words = ["jida", "jidb", "jidc", "jidd"].compactMap { key -> String? in
                 guard let d = J.number(r, key), d.isFinite else { return nil }
-                return String(UInt64(bitPattern: Int64(d)), radix: 16)
+                let bits = d.bitPattern
+                return String(UInt64(bits), radix: 16)
             }
             if words.count == 4 {
                 lock.lock()
@@ -480,23 +601,13 @@ public final class MachineController: @unchecked Sendable {
                 lock.unlock()
             }
         }
-        // settings read progress
-        lock.lock()
-        let count = configReadCount
-        let completion = configReadCompletion
-        if count > 0 { configReadCount -= 1 }
-        lock.unlock()
-        if count == 1, let completion {
-            configReadCompletion = nil
-            DispatchQueue.global().async { completion() }
-        }
         // init handshake: initializing clears only after the LAST init response
         lock.lock()
         if pendingInitLines > 0 {
             pendingInitLines -= 1
             let done = pendingInitLines == 0
             lock.unlock()
-            if done { finishInitialization() }
+            if done { finishInitialization(failed: false) }
         } else {
             lock.unlock()
         }
@@ -506,8 +617,6 @@ public final class MachineController: @unchecked Sendable {
         }
         return pump
     }
-
-    private var seenLimitAxes: Set<String> = []
 
     private func readAxisConfig(_ r: [String: Any], axisKey: String) {
         guard let axis = J.object(r, axisKey) else { return }
@@ -531,6 +640,11 @@ public final class MachineController: @unchecked Sendable {
         // ---- snapshot under lock, then mutate state WITHOUT holding it ----
         lock.lock()
         var s = status
+        // delta reports: MERGE keys, never overwrite (review P1-2 — a delta
+        // without "coor" must not clobber the active WCS)
+        for (k, v) in sr {
+            if let d = (v as? NSNumber)?.doubleValue, d.isFinite { s.raw[k] = d }
+        }
         if let stat = J.int(sr, "stat", in: 0...255) {
             s.stat = CombinedState(rawValue: stat) ?? .initializing
         }
@@ -540,10 +654,13 @@ public final class MachineController: @unchecked Sendable {
         if let x = J.number(sr, "posx") { s.pos.x = x }
         if let y = J.number(sr, "posy") { s.pos.y = y }
         if let z = J.number(sr, "posz") { s.pos.z = z }
+        // work coords fallback: mpos − ofs when the profile omits posx/y/z
+        if sr["posx"] == nil, let ox = s.raw["ofsx"] { s.pos.x = s.mpos.x - ox }
+        if sr["posy"] == nil, let oy = s.raw["ofsy"] { s.pos.y = s.mpos.y - oy }
+        if sr["posz"] == nil, let oz = s.raw["ofsz"] { s.pos.z = s.mpos.z - oz }
         if let f = J.number(sr, "feed") { s.feed = f }
         if let sp = J.number(sr, "sps") { s.spindleSpeed = sp }
         if let h = J.number(sr, "home") { s.homedFlags = UInt(max(0, min(Double(UInt.max), h))) }
-        s.raw = sr.compactMapValues { ($0 as? NSNumber)?.doubleValue }
         let wasStreaming = streaming
         let wasHomed = flags.homed
         if let st = J.int(sr, "stat", in: 0...255) {
@@ -552,15 +669,19 @@ public final class MachineController: @unchecked Sendable {
         if let home = J.number(sr, "home") {
             flags.homed = (home != 0)
         }
+        if sr["ilck"] != nil || sr["safe"] != nil || sr["estp"] != nil {
+            safetyTelemetrySeen = true
+        }
         status = s
         let snapshot = s
         let homedNow = flags.homed
+        let spsReported = sr["sps"] != nil
         lock.unlock()
         onStatus?(snapshot)
         if homedNow && !wasHomed { fireOnce("homed") }
 
         // safety fields (§5.2) — abort any active stream the instant the
-        // cover opens or the e-stop trips (NO locks held here)
+        // cover opens or the e-stop/ESC trips (NO locks held here)
         var safetyTripped = false
         if let ilck = J.number(sr, "ilck") {
             let open = (ilck != 0)
@@ -569,14 +690,17 @@ public final class MachineController: @unchecked Sendable {
         }
         if sr["safe"] != nil, let safe = J.number(sr, "safe") {
             let bits = Int(safe)
-            let open = (bits & 0x1) != 0   // 0x1 = INTERLOCK OPEN
+            let open = (bits & 0x1) != 0          // interlock OPEN
+            let escFault = (bits & 0xE) != 0      // offline | lockout | rebooting
             updateFlags {
                 $0.interlock = open
-                $0.escRebooting = (bits & 0x2) != 0 // app maps ESC offline → rebooting
+                $0.escRebooting = escFault
             }
-            safetyTripped = safetyTripped || (open && wasStreaming)
+            safetyTripped = safetyTripped || ((open || escFault) && wasStreaming)
         }
         if safetyTripped {
+            // a tripped machine must be re-homed before further motion
+            updateFlags { $0.homed = false }
             cancel(retractZ: false, reason: .safetyStop)
         }
         if let estp = J.int(sr, "estp", in: 0...7) {
@@ -592,6 +716,9 @@ public final class MachineController: @unchecked Sendable {
                 finished(.success(()))
             }
         }
+        // spindleRunning must not be clobbered when the profile omits sps
+        // (handled in AppModel via spsReported)
+        _ = spsReported
     }
 
     /// processEstop (§7.2).
@@ -609,6 +736,7 @@ public final class MachineController: @unchecked Sendable {
                 lock.lock()
                 flow.clearFlowControlState()
                 lock.unlock()
+                cancelJogResumeTimer()
                 if wasInitializing { machineInit() }
             }
             if (estp & 0x2) != 0 { // UNACKED
@@ -623,17 +751,22 @@ public final class MachineController: @unchecked Sendable {
     }
 
     private func processProbe(_ prb: [String: Any]) {
+        lock.lock()
+        let cb = probeCompletion
+        probeCompletion = nil
+        lock.unlock()
+        guard let cb else { return }
+        // g2core nests coordinates under "c"; TinyG classic reports them flat
+        let coords = J.object(prb, "c") ?? prb
+        // polarity per firmware: e != 0 → probe SUCCEEDED (contact made)
         let e = J.int(prb, "e") ?? 0
-        if let c = J.object(prb, "c") {
-            var p = MachinePosition()
-            p.x = J.number(c, "x") ?? probeTarget.x
-            p.y = J.number(c, "y") ?? probeTarget.y
-            p.z = J.number(c, "z") ?? probeTarget.z
-            if let cb = probeCompletion {
-                probeCompletion = nil
-                if e == 0 { cb(.success(p)) } else { cb(.failure(CoreError.unsupported("probe error \(e)"))) }
-            }
+        guard e != 0, let z = J.number(coords, "z") else {
+            cb(.failure(CoreError.unsupported("probe failed (no contact)")))
+            return
         }
+        cb(.success(MachinePosition(x: J.number(coords, "x") ?? 0,
+                                    y: J.number(coords, "y") ?? 0,
+                                    z: z)))
     }
 
     // MARK: - Public command surface (§6, §8)
@@ -647,51 +780,35 @@ public final class MachineController: @unchecked Sendable {
     }
 
     public func readSettings(completion: (() -> Void)? = nil) {
-        // NOTE: does not re-enqueue if MachineInit already queued RequestSettings —
-        // the caller passes a completion that resolves off configReadCount, and
-        // machineInit's queued settings lines satisfy it.
+        // During init, RequestSettings is already queued — the completion is
+        // satisfied by finishInitialization instead (review P1-4).
         lock.lock()
-        let alreadyQueued = configReadCount > 0 || pendingInitLines > 0
-        if !alreadyQueued { configReadCount = templates.requestSettings.count }
-        let queued = !alreadyQueued
-        if completion != nil { configReadCompletion = completion }
+        let duringInit = pendingInitLines > 0
+        if !duringInit {
+            configReadCount = templates.requestSettings.count
+            if completion != nil { configReadCompletion = completion }
+        }
         lock.unlock()
-        if queued {
+        if !duringInit {
             enqueue(templates.requestSettings.map { ($0, LineType.request) })
         }
     }
 
     /// Feedhold `!\n` (§5.3 / pause).
-    public func pause() { sendLineRaw("!\n") }
+    public func pause() {
+        cancelJogResumeTimer()
+        sendLineRaw("!\n")
+    }
 
     /// Cycle resume `~\n`.
     public func resume() { sendLineRaw("~\n") }
 
-    /// End a jog cycle cleanly: feedhold `!` + planner flush (`%` / `{"qf":""}`),
-    /// then clear the hold state after 1 s so the machine returns to idle
-    /// instead of staying parked in Hold (review P0-3).
-    public func stopJogNow() {
-        sendLineRaw("!\n")
-        if machine.type == .avrFTDI {
-            sendLineRaw("{\"qf\":\"\"}\n")
-        } else {
-            sendLineRaw("%\n")
-        }
-        port.drain()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, self.isConnected else { return }
-            self.lock.lock()
-            self.flow.finishFlush()
-            self.lock.unlock()
-            self.resume()   // `~` with an empty queue exits Hold → idle
-            self.refreshStatus()
-        }
-    }
-
     /// Real firmware-level stop: feedhold `!` → planner flush (`%` on ARM,
-    /// `{"qf":""}` on AVR) → `M5` → optional `G53 G0 Z0` retract.
-    /// The retract is NEVER sent on safety trips (cover open / e-stop).
+    /// `{"qf":""}` on AVR) → raw out-of-band `M5` (never flow-controlled —
+    /// review P0-3.1) → optional `G53 G0 Z0` retract.
+    /// The retract is NEVER sent on safety trips or unhomed machines.
     public func cancel(retractZ: Bool = true, reason: CoreError = .estopActive) {
+        cancelJogResumeTimer()
         // 1. feedhold + planner flush immediately (raw, out-of-band)
         sendLineRaw("!\n")
         if machine.type == .avrFTDI {
@@ -699,20 +816,29 @@ public final class MachineController: @unchecked Sendable {
         } else {
             sendLineRaw("%\n")               // ARM: real-time queue-flush char
         }
-        port.drain()
-        // 2. host-side cleanup
+        // 2. host-side cleanup + raw M5 (bypasses flow control entirely)
         flushJobQueue(reason: reason)
         port.flushData()
         lock.lock()
         flow.clearFlowControlState()
         flow.killFlag = false
         lock.unlock()
-        // 3. spindle off, then retract only for operator-initiated cancels
-        var lines: [String] = ["M5"]
-        if retractZ {
-            lines.append(contentsOf: templates.postCancel(retractZ: true).dropFirst()) // G53 G0 Z0
+        sendLineRaw("M5\n")
+        if machine.type == .avrFTDI {
+            sendInit("rx")   // re-learn the AVR window after the flush
         }
-        enqueue(lines.map { ($0, LineType.gcode) })
+        // 3. retract only for operator-initiated cancels on a homed, safe machine
+        if retractZ {
+            let f = flagsSnapshot()
+            if f.homed && !f.estop && !f.interlock && !f.escRebooting {
+                enqueue([("G53 G0 Z0", .gcode)])
+            }
+        }
+        // 4. a tripped machine must be re-homed before further motion (§7.3)
+        if isSafetyStop(reason) {
+            updateFlags { $0.homed = false }
+            refreshStatus()
+        }
     }
 
     public func flushJobQueue(reason: CoreError = .estopActive) {
@@ -734,9 +860,12 @@ public final class MachineController: @unchecked Sendable {
         log(line, received: false)
     }
 
-    /// Set work origin: G10 L2 P<coord> (§6.3) — only provided axes are emitted.
+    /// Set work origin: G10 L2 P<coord> (§6.3) — metric + absolute enforced,
+    /// only provided axes are emitted.
     public func setWorkOrigin(coord: Int, x: Double?, y: Double?, z: Double?) {
-        enqueue(templates.setWorkOrigin(coord: coord, x: x, y: y, z: z).map { ($0, LineType.gcode) })
+        var lines = ["G21 G90"]
+        lines += templates.setWorkOrigin(coord: coord, x: x, y: y, z: z)
+        enqueue(lines.map { ($0, LineType.gcode) })
     }
 
     /// Set cached tool offset (G55 C, §6.3).
@@ -758,7 +887,7 @@ public final class MachineController: @unchecked Sendable {
         guard rpm > 0, rpm <= maxRPM else {
             throw CoreError.unsupported("RPM \(rpm) outside 1…\(maxRPM) for this machine")
         }
-        enqueue([("M3 S\(rpm)", .gcode)])
+        enqueue([("G21", .gcode), ("M3 S\(rpm)", .gcode)])
     }
     public func spindleOff() {
         enqueue([("M5", .gcode)])
@@ -767,15 +896,17 @@ public final class MachineController: @unchecked Sendable {
     /// Jogging (§6.5): absolute machine-coordinate target, clamped to travel.
     public func jog(axis: Axis, toTarget target: Double) throws {
         try guardSafeToMove()
-        let lims = lock.withLock { limits }
         let valid = lock.withLock { limitsValid }
         guard valid else { throw CoreError.unsupported("machine travel limits not loaded yet") }
+        guard target.isFinite else { throw CoreError.unsupported("non-finite jog target") }
+        let lims = lock.withLock { limits }
         let clamped: Double
         switch axis {
         case .x: clamped = min(max(target, lims.min.x), lims.max.x)
         case .y: clamped = min(max(target, lims.min.y), lims.max.y)
         case .z: clamped = min(max(target, lims.min.z), lims.max.z)
         }
+        enqueue([("G21 G90", .gcode)])
         enqueue(templates.jog(axis: axis.rawValue, pos: clamped).map { ($0, LineType.motion) })
     }
 
@@ -804,17 +935,23 @@ public final class MachineController: @unchecked Sendable {
         try jogIncremental(axis: a, delta: delta)
     }
 
-    /// Homing (§6.2) — refused on estop/interlock/ESC, requires real limits.
+    /// Homing (§6.2) — metric-enforced, refused on estop/interlock/ESC/motion,
+    /// requires real limits, clears the homed flag at start.
     public func home(completion: (() -> Void)? = nil) throws {
         let f = flagsSnapshot()
         guard f.connected else { throw CoreError.machineNotConnected }
         guard !f.estop else { throw CoreError.estopActive }
         guard !f.interlock else { throw CoreError.interlockOpen }
         guard !f.escRebooting else { throw CoreError.estopActive }
+        guard f.idle, !streaming, !flagsSnapshot().initializing else {
+            throw CoreError.unsupported("machine is moving or initializing")
+        }
         let valid = lock.withLock { limitsValid }
         guard valid else { throw CoreError.unsupported("machine travel limits not loaded yet — run Read settings") }
         let lims = lock.withLock { limits }
+        updateFlags { $0.homed = false }
         var lines: [String] = []
+        lines.append("G21 G90")   // staging coordinates are millimetres (P0-5)
         lines.append("(homing)")
         lines.append("M30")
         lines.append(String(format: "G28.3 X%.3f Y%.3f Z%.3f", lims.max.x + 1, lims.max.y + 1, lims.min.z - 1))
@@ -828,25 +965,41 @@ public final class MachineController: @unchecked Sendable {
         }
     }
 
-    /// G38.2 Z-probe (§6.4): spindle off first, restore G90 unconditionally,
-    /// V1 re-probe uses the same relative probe distance.
+    /// G38.2 Z-probe (§6.4): metric preamble, spindle off first, validated
+    /// parameters, G90 restored unconditionally. On V1 the slow second probe
+    /// is skipped (fast probe + retract only) — no dual-probe race (P0-6).
     public func probeZ(startZ: Double, distance: Double = -100, speed: Double = 100,
                        completion: ((Result<Double, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
         do { try guardSafeToMove() } catch { completion?(.failure(error)); return }
-        guard distance < 0 else { completion?(.failure(CoreError.unsupported("probe distance must be negative"))); return }
+        let valid = lock.withLock { limitsValid }
+        guard valid else { completion?(.failure(CoreError.unsupported("machine travel limits not loaded"))); return }
+        guard startZ.isFinite, distance.isFinite, speed.isFinite else {
+            completion?(.failure(CoreError.unsupported("non-finite probe parameter"))); return
+        }
+        let lims = lock.withLock { limits }
+        guard lims.min.z ... lims.max.z ~= startZ else {
+            completion?(.failure(CoreError.unsupported("startZ \(startZ) outside Z travel"))); return
+        }
+        guard distance < 0, (10...200).contains(Int(speed)) else {
+            completion?(.failure(CoreError.unsupported("probe distance must be negative; speed 10–200 mm/min"))); return
+        }
+        guard startZ + distance >= lims.min.z - 5 else {
+            completion?(.failure(CoreError.unsupported("probe would travel beyond Z soft limit"))); return
+        }
         var lines: [String] = []
+        lines.append("G21 G90")                                   // mm, absolute (P0-5)
         lines.append("M5")                                        // never probe with a spinning tool
         lines.append(String(format: "G53 G0 Z%.3f", startZ))       // setup rapid to probe height
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
         let v1 = machine.type == .avrFTDI
         lines.append(contentsOf: templates.probeCycleFinish(
-            v1ReprobeRetract: v1 ? 2 : nil,
+            v1ReprobeRetract: nil,        // V1: skip the slow second probe (no dual-probe race)
             retract: 2,
-            axis: "z",
-            pos: distance                                        // relative re-probe distance
+            axis: "z"
         ))
         lines.append("G90")                                       // ALWAYS restore absolute mode
+        lines.append("G21")
         lines.append(contentsOf: templates.refreshStatus)
         lock.lock()
         probeCompletion = { result in
@@ -868,18 +1021,60 @@ public final class MachineController: @unchecked Sendable {
         if f.interlock { throw CoreError.interlockOpen }
         if f.escRebooting { throw CoreError.estopActive }
         if f.initializing { throw CoreError.unsupported("machine is initializing") }
+        if initFailed { throw CoreError.unsupported("machine identity not confirmed") }
         if !f.homed { throw CoreError.notHomed }
         if !f.idle { throw CoreError.unsupported("machine is moving — wait for idle") }
     }
 
+    // MARK: - Jog resume timer (P0-2)
+
+    /// Ends a jog cycle cleanly: feedhold + planner flush, then (only if the
+    /// machine is unhurt, idle-streaming-free, and actually in Hold) a single
+    /// `~` to exit Hold. The timer is cancellable and is cancelled by cancel(),
+    /// pause(), disconnect(), estop, and new jogs.
+    public func stopJogNow() {
+        cancelJogResumeTimer()
+        sendLineRaw("!\n")
+        if machine.type == .avrFTDI {
+            sendLineRaw("{\"qf\":\"\"}\n")
+        } else {
+            sendLineRaw("%\n")
+        }
+        port.drain()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let f = self.flagsSnapshot()
+            let st = self.lock.withLock { self.status.stat }
+            // Only resume when it is safe and actually needed (in Hold,
+            // nothing streaming, no safety trip)
+            guard self.isConnected, !f.estop, !f.interlock, !f.escRebooting,
+                  !self.lock.withLock({ self.streaming }),
+                  st == .hold else {
+                self.refreshStatus()
+                return
+            }
+            self.resume()
+            self.refreshStatus()
+        }
+        lock.lock()
+        jogResumeWork = work
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func cancelJogResumeTimer() {
+        lock.lock()
+        let w = jogResumeWork
+        jogResumeWork = nil
+        lock.unlock()
+        w?.cancel()
+    }
+
+    // MARK: - One-shot events
+
     private var onceHandlers: [(String, () -> Void)] = []
     private func onEventOnce(_ name: String, _ cb: @escaping () -> Void) {
         lock.lock(); onceHandlers.append((name, cb)); lock.unlock()
-    }
-
-    /// Public one-shot event wait (used by the CLI to await init).
-    public func onEventOncePublic(_ name: String, _ cb: @escaping () -> Void) {
-        onEventOnce(name, cb)
     }
 
     private func fireOnce(_ name: String) {
@@ -892,6 +1087,16 @@ public final class MachineController: @unchecked Sendable {
         lock.unlock()
         for h in handlers { DispatchQueue.global().async(execute: h) }
     }
+
+    /// Public one-shot event wait (used by the CLI to await init).
+    public func onEventOncePublic(_ name: String, _ cb: @escaping () -> Void) {
+        onEventOnce(name, cb)
+    }
+}
+
+private func isSafetyStop(_ reason: CoreError) -> Bool {
+    if case CoreError.safetyStop = reason { return true }
+    return false
 }
 
 extension NSLock {

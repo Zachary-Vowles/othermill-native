@@ -10,33 +10,44 @@ public struct ToolpathSegment: Sendable {
 }
 
 public struct ParsedProgram: Sendable {
+    public var id = UUID()
     public var segments: [ToolpathSegment] = []
     public var spindleOnLines: [(line: Int, rpm: Int)] = []
     public var bounds: (min: SIMD3<Double>, max: SIMD3<Double>) = (SIMD3(0, 0, 0), SIMD3(0, 0, 0))
     public var lineCount = 0
-    /// Comment-stripped lines safe to stream (see `rejected` for blocked ones).
+    /// Comment-stripped, allowlist-checked lines safe to stream.
     public var streamableLines: [String] = []
     /// Lines rejected by the adversarial allowlist (index + text + reason).
     public var rejected: [(index: Int, text: String, reason: String)] = []
-    /// Max spindle RPM requested by any M3 S<rpm> word.
+    /// Max spindle RPM requested by ANY S word (modal, split-line, M4 included).
     public var maxRequestedRPM: Int = 0
 }
 
 /// Minimal G-code interpreter for toolpath preview + streaming prep.
-/// Supports G0/G1/G2/G3 (IJ arc form, chord-approximated), G90/G91, G20/G21,
-/// G53, M3/M5, modal continuation, and an adversarial allowlist that blocks
-/// protocol-injection payloads (JSON config lines, raw control chars, etc.).
+/// Supports G0/G1/G2/G3 (IJ arc form, chord-approximated, full circles),
+/// G90/G91, G20/G21, G53, M3/M4/M5, modal continuation, and a strict
+/// adversarial allowlist: untrusted files may only use motion-class codes —
+/// JSON/control characters, G10/G28/G30/G38/G53/G92, and unknown M-codes are
+/// rejected (review P0-SEC-1).
 public enum GCodeParser {
     /// Characters that must never reach the firmware from an untrusted file:
     /// JSON braces, TinyG query/override chars, feedhold/resume, program %.
     static let forbiddenCharacters: Set<Character> = ["{", "}", "$", "?", "!", "~", "%", "="]
+
+    /// Strict allowlist for untrusted programs. `G53` is rejected: a downloaded
+    /// file has no business driving machine coordinates.
+    static let allowedGCodes: Set<Int> = [0, 1, 2, 3, 4, 17, 18, 19, 20, 21,
+                                          40, 49, 54, 55, 56, 57, 58, 59, 80, 90, 91, 94]
+    static let allowedMCodes: Set<Int> = [2, 3, 4, 5, 30]
+    static let allowedLetters: Set<Character> = ["G", "M", "X", "Y", "Z", "I", "J", "K",
+                                                 "R", "F", "S", "P", "N"]
 
     public static func parse(_ text: String) -> ParsedProgram {
         var p = ParsedProgram()
         var pos = SIMD3<Double>(0, 0, 0)
         var absolute = true
         var mm = true
-        var machineCoords = false   // G53 prefix
+        var machineCoords = false   // G53 on the current line (preview only)
         var lastMotionMode: Int?    // modal G0–G3 continuation
 
         func coord(_ raw: Double, axis: Int) -> Double {
@@ -50,7 +61,12 @@ public enum GCodeParser {
         }
         func scale(_ v: Double) -> Double { mm ? v : v * 25.4 }
 
-        for (idx, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+        // normalize CRLF/CR so line numbers match the source file (review P2-3)
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        for (idx, rawLine) in normalized.components(separatedBy: "\n").enumerated() {
             p.lineCount = idx + 1
             var line = rawLine
             if let semi = line.firstIndex(of: ";") { line = String(line[..<semi]) }
@@ -60,41 +76,76 @@ public enum GCodeParser {
             let t = line.trimmingCharacters(in: .whitespaces)
             if t.isEmpty || t == "%" { continue }
 
-            // ---- adversarial allowlist (P0-SEC-1) ----
-            if t.contains(where: { forbiddenCharacters.contains($0) }) {
+            // ---- adversarial allowlist (review P0-SEC-1/9) ----
+            let scalars = t.unicodeScalars
+            if scalars.contains(where: { forbiddenCharacters.contains(Character($0)) }) {
                 p.rejected.append((idx, String(t.prefix(120)),
                                    "contains a reserved protocol/control character"))
                 continue
             }
-            if t.unicodeScalars.contains(where: { $0.value < 0x20 }) {
-                p.rejected.append((idx, String(t.prefix(120)), "contains control characters"))
+            if scalars.contains(where: { $0.value < 0x20 || $0.value > 0x7E }) {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "contains non-printable-ASCII characters"))
+                continue
+            }
+            if t.utf8.count > 250 {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "exceeds the 250-byte RX line limit"))
                 continue
             }
 
             let upper = t.uppercased()
             let words = tokenize(upper)
 
+            // word allowlist
+            if let bad = words.first(where: { !allowedLetters.contains($0.0) }) {
+                p.rejected.append((idx, String(t.prefix(120)), "unexpected word '\(bad.0)'"))
+                continue
+            }
+
+            // G/M allowlist (fractional G-codes like G38.2 fail Int(exactly:) → rejected)
+            for (letter, value) in words {
+                guard let code = Int(exactly: value) else {
+                    p.rejected.append((idx, String(t.prefix(120)), "unparseable \(letter)-word"))
+                    continue // handled per-word below
+                }
+                switch letter {
+                case "G" where !allowedGCodes.contains(code):
+                    p.rejected.append((idx, String(t.prefix(120)), "G\(code) is not allowed from a file"))
+                case "M" where !allowedMCodes.contains(code):
+                    p.rejected.append((idx, String(t.prefix(120)), "M\(code) is not allowed from a file"))
+                default: break
+                }
+            }
+            if p.rejected.last?.index == idx { continue }
+
             if words.contains(where: { $0.0 == "G" && $0.1 == 90 }) { absolute = true }
             if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) { absolute = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 20 }) { mm = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 21 }) { mm = true }
+            machineCoords = words.contains(where: { $0.0 == "G" && $0.1 == 53 })
+            if machineCoords {
+                p.rejected.append((idx, String(t.prefix(120)), "G53 machine-coordinate motion is not allowed from a file"))
+                continue
+            }
 
-            if let s = words.first(where: { $0.0 == "S" })?.1, s.isFinite,
-               words.contains(where: { $0.0 == "M" && $0.1 == 3 }) {
-                p.spindleOnLines.append((idx, Int(max(0, min(99999, s)))))
-                p.maxRequestedRPM = max(p.maxRequestedRPM, Int(s))
+            // EVERY S word counts (modal/split-line/duplicate S, M4 included)
+            for (letter, value) in words where letter == "S" && value.isFinite && value >= 0 {
+                let rpm = Int(min(value, 999_999))
+                p.spindleOnLines.append((idx, rpm))
+                p.maxRequestedRPM = max(p.maxRequestedRPM, rpm)
             }
 
             p.streamableLines.append(t)
 
             let motionWord = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) }
+            if let mw = motionWord { lastMotionMode = Int(mw.1) }
             let hasAxis = words.contains { "XYZ".contains($0.0) }
             let motion = motionWord.map { Int($0.1) } ?? lastMotionMode
             guard let m = motion, hasAxis else {
                 machineCoords = false
                 continue
             }
-            lastMotionMode = m
 
             var target = pos
             var got = false
@@ -107,21 +158,23 @@ public enum GCodeParser {
                 }
             }
 
-            if m == 2 || m == 3 {
+            if m == 2 || m == 3, got {
                 // Arc (IJ center form, XY plane): chord-approximate so sweeping
-                // collisions are visible in the preview.
+                // collisions are visible. start == end ⇒ full 360° sweep.
                 let i = words.first { $0.0 == "I" }?.1 ?? 0
                 let j = words.first { $0.0 == "J" }?.1 ?? 0
                 let center = SIMD3<Double>(pos.x + scale(i), pos.y + scale(j), pos.z)
                 let r = simd_length(SIMD2<Double>(pos.x - center.x, pos.y - center.y))
-                if r > 0.01, got {
+                if r > 0.01 {
                     let start = SIMD2<Double>(pos.x, pos.y)
                     let end = SIMD2<Double>(target.x, target.y)
                     let a0 = atan2(start.y - center.y, start.x - center.x)
                     var a1 = atan2(end.y - center.y, end.x - center.x)
-                    if m == 2 && a1 > a0 { a1 -= 2 * .pi }      // CW
-                    if m == 3 && a1 < a0 { a1 += 2 * .pi }      // CCW
-                    let steps = max(8, Int(abs(a1 - a0) / (Double.pi / 16)))
+                    let full = abs(a1 - a0) < 1e-9
+                    if m == 2 && (a1 > a0 || full) { a1 -= 2 * .pi }      // CW
+                    if m == 3 && (a1 < a0 || full) { a1 += 2 * .pi }      // CCW
+                    let sweep = full ? 2 * .pi : abs(a1 - a0)
+                    let steps = max(12, Int(sweep / (Double.pi / 16)))
                     var prev = pos
                     for k in 1...steps {
                         let a = a0 + (a1 - a0) * Double(k) / Double(steps)

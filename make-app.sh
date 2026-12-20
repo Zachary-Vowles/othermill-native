@@ -16,7 +16,9 @@ APP="Othermill.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Othermill"
-[[ -d "$RESBUNDLE" ]] && cp -R "$RESBUNDLE" "$APP/Contents/MacOS/"
+# SwiftPM's Bundle.module accessor looks at Bundle.main.bundleURL + name,
+# i.e. directly inside the .app root (NOT Contents/Resources) — review P2-1
+[[ -d "$RESBUNDLE" ]] && cp -R "$RESBUNDLE" "$APP/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -38,5 +40,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP" 2>/dev/null || true
+codesign --force --sign - "$APP"
 echo "Built $APP (drag to /Applications or run: open $APP)"

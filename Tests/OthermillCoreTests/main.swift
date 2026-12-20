@@ -82,9 +82,13 @@ do {
     // drain credits to below the floor → motion blocked
     for _ in 0..<20 { fc.didSend(line: "G1 X1", wirePayload: "G1 X1\n", type: .motion) }
     checkEqual(fc.canSend("G1 X2 Y2", type: .motion), -7, "ARM: motion blocked below credit floor")
-    // footer restores a credit per processed line
+    // footers do NOT restore planner credits (they fire on parse); only qr does
     _ = fc.processFooter(protocolVersion: 1, status: 0, processedLength: "G1 X1 Y1\n".utf8.count + 1)
-    checkEqual(fc.lineCredits, 8, "ARM: credit restored by footer")
+    checkEqual(fc.lineCredits, 7, "ARM: footer does not touch planner credits")
+    fc.processQueueReport(buffersAvailable: 8)
+    checkEqual(fc.lineCredits, 8, "ARM: qr sets credits exactly")
+    fc.processQueueReport(buffersAvailable: 3)
+    checkEqual(fc.lineCredits, 3, "ARM: low qr LOWERS credits (no max() pinning)")
 
     var fc2 = FlowController(arch: .arm)
     fc2.didSend(line: String(repeating: "x", count: 1200), wirePayload: String(repeating: "x", count: 1201), type: .gcode)
@@ -163,8 +167,9 @@ do {
     G53 G0 Z-55
     """
     let p = GCodeParser.parse(evil)
-    check(p.rejected.count == 2, "JSON control lines rejected (\(p.rejected.count))")
-    checkEqual(p.streamableLines.count, 3, "benign lines still streamable")
+    check(p.rejected.count == 3, "JSON + G53 lines rejected (\(p.rejected.count))")
+    checkEqual(p.streamableLines.count, 2, "benign lines still streamable")
+    check(p.rejected.contains { $0.reason.contains("G53") }, "G53 machine-coord motion rejected")
     checkEqual(p.maxRequestedRPM, 99999, "overspeed S captured for pre-flight")
 }
 

@@ -5,17 +5,22 @@ import Darwin
 
 /// Raw POSIX serial port: 115200 8N1, no flow control, DTR+RTS asserted,
 /// 3 open attempts with 50 ms sleeps (protocol spec §2).
-/// The port is opened exclusively (TIOCEXCL); USB unplug is reported via
+/// The port is opened exclusively (TIOCEXCL, failure aborts the open); all
+/// writes/drains/flushes are serialized on a dedicated queue (no interleaved
+/// mid-line writes, no fd-use-after-close); USB unplug is reported via
 /// `onDisconnected` instead of spinning on EOF.
 public final class PosixSerialPort: @unchecked Sendable {
     public private(set) var path: String
     private var fd: Int32 = -1
     private var closed = false
     private let queue = DispatchQueue(label: "othermill.serial.read")
+    /// All FD-mutating I/O (write/drain/flush) runs here, serialized.
+    private let ioQueue = DispatchQueue(label: "othermill.serial.io")
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private let bufferSize = 4096
-    private static let maxLineBytes = 4096
+    private static let maxBufferBytes = 8192
+    private static let maxLineBytes = 8192
     public var onLine: ((String) -> Void)?
     public var onError: ((String) -> Void)?
     public var onDisconnected: ((String) -> Void)?
@@ -39,21 +44,31 @@ public final class PosixSerialPort: @unchecked Sendable {
 
     private func openOnce() -> Bool {
         stateLock.lock()
-        if !closed && fd >= 0 {
-            // already open — close the stale descriptor first (leak guard)
-            let stale = fd
+        let wasOpen = !closed && fd >= 0
+        stateLock.unlock()
+
+        if wasOpen {
+            // cancel the source; its cancel handler owns closing the old fd
+            // (never close it manually here — double-close risk, review P1-3)
+            stateLock.lock()
+            let stale = readSource
+            readSource = nil
             fd = -1
+            closed = true
             stateLock.unlock()
-            readSource?.cancel()
-            Darwin.close(stale)
-        } else {
-            stateLock.unlock()
+            stale?.cancel()
+            ioQueue.sync { }   // let any in-flight I/O drain before re-open
         }
 
         let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard f >= 0 else { return false }
-        // exclusive access: no second process can interleave bytes mid-line
-        _ = ioctl(f, TIOCEXCL)
+        // exclusive access: no second process can interleave bytes mid-line;
+        // if the lock cannot be taken, someone else owns this port
+        guard ioctl(f, TIOCEXCL) == 0 else {
+            Darwin.close(f)
+            onError?("port \(path) is locked by another process")
+            return false
+        }
 
         var tio = termios()
         guard tcgetattr(f, &tio) == 0 else { Darwin.close(f); return false }
@@ -103,7 +118,9 @@ public final class PosixSerialPort: @unchecked Sendable {
             Darwin.close(f)
         }
         src.resume()
+        stateLock.lock()
         readSource = src
+        stateLock.unlock()
         return true
     }
 
@@ -111,7 +128,6 @@ public final class PosixSerialPort: @unchecked Sendable {
         stateLock.lock()
         if closed { stateLock.unlock(); return }
         let f = fd
-        buffer.reserveCapacity(Self.maxLineBytes + 64)
         stateLock.unlock()
         guard f >= 0 else { return }
         var chunk = [UInt8](repeating: 0, count: bufferSize)
@@ -130,23 +146,26 @@ public final class PosixSerialPort: @unchecked Sendable {
         }
         stateLock.lock()
         buffer.append(contentsOf: chunk[0..<n])
-        // hard cap: a device that never terminates a line cannot OOM us
-        if buffer.count > Self.maxLineBytes {
-            buffer.removeAll(keepingCapacity: true)
-            stateLock.unlock()
-            onError?("serial line overflow (>\(Self.maxLineBytes) bytes) — discarded")
-            return
-        }
+        // split complete lines FIRST, then bound only the unterminated tail
+        // (a multi-line burst must never wipe valid footers — review P1-3)
         var lines: [String] = []
         while let idx = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
             let lineData = buffer.subdata(in: buffer.startIndex..<idx)
             buffer.removeSubrange(buffer.startIndex...idx)
             if let s = String(data: lineData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespaces), !s.isEmpty {
-                lines.append(String(s.prefix(1024)))
+                lines.append(String(s.prefix(Self.maxLineBytes)))
             }
         }
+        var overflow = false
+        if buffer.count > Self.maxBufferBytes {
+            buffer.removeAll(keepingCapacity: true)
+            overflow = true
+        }
         stateLock.unlock()
+        if overflow {
+            onError?("serial buffer overflow (>\(Self.maxBufferBytes) unterminated bytes) — resync")
+        }
         for l in lines { onLine?(l) }
     }
 
@@ -165,50 +184,71 @@ public final class PosixSerialPort: @unchecked Sendable {
 
     @discardableResult
     public func write(_ bytes: [UInt8]) -> Bool {
+        // serialized: no concurrent write() can interleave a partial line
         stateLock.lock()
-        let f = fd
         let isClosed = closed
         stateLock.unlock()
-        guard !isClosed, f >= 0 else { return false }
-        var remaining = bytes[...]
-        var deadline = Date().addingTimeInterval(2.0)   // never spin forever on EAGAIN
-        while !remaining.isEmpty {
-            if Date() > deadline { return false }
-            let n = remaining.withContiguousStorageIfAvailable { ptr -> Int in
-                Darwin.write(f, ptr.baseAddress, ptr.count)
-            } ?? -1
-            if n > 0 {
-                remaining = remaining.dropFirst(n)
-            } else if n < 0 {
-                if errno == EAGAIN || errno == EINTR { usleep(2_000); continue }
-                if errno == ENXIO || errno == EIO || errno == ENODEV {
-                    reportDisconnected("write I/O error \(errno)")
+        guard !isClosed else { return false }
+        var ok = false
+        ioQueue.sync {
+            stateLock.lock()
+            let f = fd
+            let closedNow = closed
+            stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            var remaining = bytes[...]
+            var deadline = Date().addingTimeInterval(2.0)   // never spin forever on EAGAIN
+            while !remaining.isEmpty {
+                if Date() > deadline { return }
+                let n = remaining.withContiguousStorageIfAvailable { ptr -> Int in
+                    Darwin.write(f, ptr.baseAddress, ptr.count)
+                } ?? -1
+                if n > 0 {
+                    remaining = remaining.dropFirst(n)
+                } else if n < 0 {
+                    if errno == EAGAIN || errno == EINTR { usleep(2_000); continue }
+                    if errno == ENXIO || errno == EIO || errno == ENODEV {
+                        reportDisconnected("write I/O error \(errno)")
+                    }
+                    return
                 }
-                return false
             }
+            ok = remaining.isEmpty
         }
-        return true
+        return ok
     }
 
     /// Drain TX (tcdrain) — used after feedhold/flush markers.
     public func drain() {
         stateLock.lock()
-        let f = fd
         let isClosed = closed
         stateLock.unlock()
-        guard !isClosed, f >= 0 else { return }
-        _ = Darwin.tcdrain(f)
+        guard !isClosed else { return }
+        ioQueue.sync {
+            stateLock.lock()
+            let f = fd
+            let closedNow = closed
+            stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            _ = tcdrain(f)
+        }
     }
 
     /// Flush RX+TX (used on estop: OUSBConnection::flushData).
     public func flushData() {
         stateLock.lock()
-        let f = fd
         buffer.removeAll(keepingCapacity: true)
         let isClosed = closed
         stateLock.unlock()
-        guard !isClosed, f >= 0 else { return }
-        tcflush(f, TCIOFLUSH)
+        guard !isClosed else { return }
+        ioQueue.sync {
+            stateLock.lock()
+            let f = fd
+            let closedNow = closed
+            stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            tcflush(f, TCIOFLUSH)
+        }
     }
 
     public func close() {

@@ -26,11 +26,12 @@ public struct DiscoveredPort: Sendable, Hashable {
     public var locationID: UInt64
 }
 
-// IOKit serial constants are not exported to Swift — values from IOKit/serial/IOSerialKeys.h
-// and IOKit/usb/IOUSBKeys.h (verified against the qextserialport source usage).
+// IOKit serial constants are not exported to Swift — exact values from
+// IOKit/serial/IOSerialKeys.h (the earlier "IOSerialBSDType"/"IOSerialBSDClientType"
+// pair was swapped and matched zero ports — review P1-1).
 private let kIOSerialBSDServiceValue = "IOSerialBSDClient"
-private let kIOSerialBSDTypeKey = "IOSerialBSDType"
-private let kIOSerialBSDAllTypes = "IOSerialBSDClientType"
+private let kIOSerialBSDTypeKey = "IOSerialBSDClientType"
+private let kIOSerialBSDAllTypes = "IOSerialStream"
 private let kUSBSerialNumberStringKey = "USB Serial Number"
 private let kUSBVendorIDKey = "idVendor"
 private let kUSBProductIDKey = "idProduct"
@@ -59,8 +60,10 @@ public enum MachineDiscovery {
         return nil
     }
 
-    /// Enumerates IOSerialBSDClient services + AppleUSBCDC (mirrors
-    /// QextSerialEnumeratorPrivate::getPortsInfoOSX).
+    /// Enumerates all IOSerialBSDClient services (mirrors
+    /// QextSerialEnumeratorPrivate::getPortsInfoOSX). The "AppleUSBCDC"
+    /// second pass from qextserialport is dropped: that nub carries no
+    /// callout device, so it only produced nil entries.
     public static func ports() -> [DiscoveredPort] {
         var result: [DiscoveredPort] = []
         let master = kIOMainPortDefault
@@ -68,9 +71,6 @@ public enum MachineDiscovery {
             var d = dict as! [String: Any]
             d[kIOSerialBSDTypeKey] = kIOSerialBSDAllTypes
             result += iterate(d as CFDictionary, master)
-        }
-        if let dict = IOServiceNameMatching("AppleUSBCDC") {
-            result += iterate(dict, master)
         }
         // de-dup by path
         var seen = Set<String>()
@@ -158,40 +158,45 @@ public enum MachineDiscovery {
 
     /// Groups ports into complete machines (§1.2).
     public static func machines() -> [DiscoveredMachine] {
-        var byKey: [String: (type: TinyGType, control: String?, data: String?,
-                             serial: String, name: String, location: UInt64)] = [:]
+        struct Bucket {
+            var type: TinyGType
+            var ports: [(iface: Int, path: String)]
+            var serial: String
+            var name: String
+            var location: UInt64
+        }
+        var byKey: [String: Bucket] = [:]
         for port in ports() {
             guard let type = tinyGType(vid: port.vendorID, pid: port.productID,
                                        registryPath: port.registryPath) else { continue }
             // Group by the physical USB device: locationID (+ serial) is shared
-            // by both interfaces of a composite device, so control (iface 0) and
-            // data (iface 1) land in the same bucket.
+            // by all interfaces of a composite device (review P0 discovery fix).
             let key = "\(type.rawValue)-\(port.locationID)-\(port.serialNumber)"
-            var entry = byKey[key] ?? (type, nil, nil, port.serialNumber, port.productName, 0)
-            switch type {
-            case .avrFTDI, .armAtmel:
-                entry.control = port.path
-            case .armOpenMoko:
-                if port.interfaceNumber == 0 { entry.control = port.path }
-                else if port.interfaceNumber == 1 { entry.data = port.path }
-            }
-            entry.serial = entry.serial.isEmpty ? port.serialNumber : entry.serial
-            entry.name = entry.name.isEmpty ? port.productName : entry.name
-            entry.location = port.locationID
-            byKey[key] = entry
+            var b = byKey[key] ?? Bucket(type: type, ports: [], serial: port.serialNumber,
+                                         name: port.productName, location: port.locationID)
+            b.ports.append((port.interfaceNumber ?? Int.max, port.path))
+            b.serial = b.serial.isEmpty ? port.serialNumber : b.serial
+            b.name = b.name.isEmpty ? port.productName : b.name
+            byKey[key] = b
         }
         var machines: [DiscoveredMachine] = []
-        for (_, e) in byKey {
-            guard let control = e.control else { continue }
-            let complete: Bool
-            switch e.type {
-            case .armOpenMoko: complete = e.data != nil
-            case .avrFTDI, .armAtmel: complete = true
+        for (_, b) in byKey {
+            switch b.type {
+            case .avrFTDI, .armAtmel:
+                guard let control = b.ports.min(by: { $0.iface < $1.iface })?.path else { continue }
+                machines.append(DiscoveredMachine(type: b.type, controlPort: control,
+                                                  dataPort: nil, serialNumber: b.serial,
+                                                  productName: b.name, locationID: b.location))
+            case .armOpenMoko:
+                // lowest interface = control, next = data (dual-CDC pairing,
+                // review P1-1); a single port still yields a usable machine
+                let sorted = b.ports.sorted { $0.iface < $1.iface }
+                guard let control = sorted.first?.path else { continue }
+                let data = sorted.count > 1 ? sorted[1].path : nil
+                machines.append(DiscoveredMachine(type: b.type, controlPort: control,
+                                                  dataPort: data, serialNumber: b.serial,
+                                                  productName: b.name, locationID: b.location))
             }
-            guard complete else { continue }
-            machines.append(DiscoveredMachine(type: e.type, controlPort: control,
-                                              dataPort: e.data, serialNumber: e.serial,
-                                              productName: e.name, locationID: e.location))
         }
         return machines.sorted { $0.controlPort < $1.controlPort }
     }

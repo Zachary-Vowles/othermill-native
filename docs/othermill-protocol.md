@@ -283,7 +283,7 @@ For each `{"sr":{...}}` object:
    - bit 0 (`& 1`) → interlock closed
    - bit 1 (`& 2`) → **ESC rebooting** (spindle motor controller restarting)
 4. `estp` (int) / `estpc` → `processEstop` (§7).
-5. `{"prb":{...}}` in any line → `OTinyGState::updateFromProbeJSON`: `prb.e != 0` → probing finished (state), `prb.<coords>` merged into `probeCoordinates` (`{"prb":{"e":%i,"c":{...}}}` format from embedded firmware strings).
+5. `{"prb":{...}}` in any line → probe result. **`prb.e != 0` = probe SUCCEEDED (contact made); `e == 0` = no contact** (boolean polarity, per firmware `cycle_probing.cpp`). Coordinates: g2core nests them under `prb.c`; TinyG classic reports them flat. On V1 the app skips the slow second probe to avoid a dual-probe race.
 
 ### 5.3 Buffer flow control (`OTinyGWriter` [BIN])
 

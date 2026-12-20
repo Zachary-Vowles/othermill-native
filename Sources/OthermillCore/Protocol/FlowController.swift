@@ -15,28 +15,30 @@ public enum MachineArch: Sendable {
 }
 
 /// Admission control + response accounting, mirroring the decompiled
-/// `OTinyGWriter` (protocol spec §5.3) with two corrections found in
-/// hardware bring-up review:
-///  - AVR `charWindow` is a true sliding window (decrement on send, refill
-///    from footers and the `{"r":{"rx":N}}` readback).
-///  - ARM motion credits pipeline (consume 1 per motion line, refill from
-///    footers and `{"qr":N}`) instead of serializing to one line in flight.
+/// `OTinyGWriter` (protocol spec §5.3), with hardware-review corrections:
+///  - AVR: sliding window (decrement on send, refill from footers and the
+///    `{"r":{"rx":N}}` readback). The 52-byte reserve applies only to short
+///    lines so long init JSON can never deadlock an empty buffer.
+///  - ARM: `f[]` footers fire when a line is PARSED (not executed), so they
+///    refill `pendingBytes` only. Planner credits come exclusively from
+///    `{"qr":N}` reports (exact assignment), with `{"qv":1}` enabled at init.
 public struct FlowController: Sendable {
     public var arch: MachineArch
 
     // Character-counting window (AVR): free chars in the machine's RX buffer
     public var charWindow: Int
-    // Line-mode window (ARM): bytes sent but not yet processed
+    // Line-mode window (ARM): bytes sent but not yet parsed by the firmware
     public var pendingBytes: Int
-    public var lineCredits: Int     // planner look-ahead credits, 28 total
+    public var lineCredits: Int     // free planner slots, driven by {"qr":N}
     public var awaitingInitResponse: Bool
     public var killFlag: Bool
 
     public static let plannerCredits = 28
     public static let charWindowMax = 255
     public static let charWindowReserve = 52
-    public static let pendingBytesMax = 1000
-    /// Motion lines pipeline while at least this many credits remain.
+    /// g2core USB_LINE_BUFFER_SIZE is 255 — never have more than ~250 bytes
+    /// of unparsed data in flight.
+    public static let pendingBytesMax = 250
     public static let motionCreditFloor = 8
 
     public init(arch: MachineArch) {
@@ -61,7 +63,7 @@ public struct FlowController: Sendable {
     }
 
     /// Admission check. `line` is the payload WITHOUT the trailing newline;
-    /// the newline the writer will append is accounted internally (+1 byte),
+    /// the newline the writer appends is accounted internally (+1 byte),
     /// matching `f[2] = linelen + 1` on the machine side.
     public mutating func canSend(_ line: String, type: LineType) -> Int {
         if killFlag { return -1 }
@@ -74,31 +76,32 @@ public struct FlowController: Sendable {
         case .motion:
             if line.isEmpty { return -5 }
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
-            if lineCredits < Self.motionCreditFloor { return -7 }
-            if pendingBytes >= Self.pendingBytesMax { return -1 }
             if arch == .avr {
                 if charWindow < wireLen { return -2 }
-                if charWindow - wireLen < Self.charWindowReserve { return -2 }
+                if wireLen <= 200, charWindow - wireLen < Self.charWindowReserve { return -2 }
+            } else {
+                if lineCredits < Self.motionCreditFloor { return -7 }
+                if pendingBytes >= Self.pendingBytesMax { return -1 }
             }
             return 0
         case .gcode:
             if line.isEmpty { return -5 }
-            if lineCredits < 5 { return -3 }
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
             if arch == .avr {
                 if charWindow < wireLen { return -2 }
-                if charWindow - wireLen < Self.charWindowReserve { return -2 }
-                return killFlag ? -1 : 0
+                if wireLen <= 200, charWindow - wireLen < Self.charWindowReserve { return -2 }
+                return 0
             }
+            if lineCredits < 5 { return -3 }
             if pendingBytes >= Self.pendingBytesMax { return -1 }
             return 0
         case .request:
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
             if arch == .avr {
                 if charWindow < wireLen { return -2 }
-                if charWindow - wireLen < Self.charWindowReserve { return -2 }
+            } else if pendingBytes >= Self.pendingBytesMax {
+                return -1
             }
-            if arch == .arm && pendingBytes >= Self.pendingBytesMax { return -1 }
             return 0
         }
     }
@@ -116,29 +119,29 @@ public struct FlowController: Sendable {
         let wireLen = wirePayload.utf8.count
         pendingBytes += wireLen
         if arch == .avr {
-            // sliding window: bytes just consumed
             charWindow = max(0, charWindow - wireLen)
         }
         if type == .motion { lineCredits = max(0, lineCredits - 1) }
     }
 
-    /// Footer `f:[protocol, status, linelen]` — `linelen` is the processed
-    /// line length + 1; refills the AVR window and ARM pending/credit buckets.
+    /// Footer `f:[protocol, status, linelen]` — fires when the firmware PARSES
+    /// the line. Refills the AVR window and ARM pendingBytes; planner credits
+    /// are NOT touched here (they come from `{"qr":N}`).
     public mutating func processFooter(protocolVersion: Int, status: Int, processedLength: Int) -> Int {
         if processedLength > 0 {
             if arch == .avr {
                 charWindow = min(Self.charWindowMax, charWindow + processedLength)
             }
             pendingBytes = max(0, pendingBytes - processedLength)
-            lineCredits = min(Self.plannerCredits, lineCredits + 1)
         }
         awaitingInitResponse = false
         return status
     }
 
-    /// `{"qr":N}` — planner buffers available; restores motion credits directly.
+    /// `{"qr":N}` — planner buffers available: EXACT assignment (a low report
+    /// must lower the credits, not be ignored).
     public mutating func processQueueReport(buffersAvailable: Int) {
-        lineCredits = min(Self.plannerCredits, max(lineCredits, buffersAvailable))
+        lineCredits = min(Self.plannerCredits, max(0, buffersAvailable))
     }
 
     /// Finish the post-`%` flush pause (original: QTimer::singleShot(1000, finishFlush)).

@@ -34,7 +34,8 @@ public enum Mustache {
             return String(format: "%.3f", d).replacingOccurrences(of: #"(\.\d*?)0+$"#,
                                                                   with: "$1",
                                                                   options: .regularExpression)
-                       .replacingOccurrences(of: #"\.$"#, with: "")
+                       .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
+                       .replacingOccurrences(of: "^-0$", with: "0", options: .regularExpression)
         case .int(let i): return String(i)
         }
     }

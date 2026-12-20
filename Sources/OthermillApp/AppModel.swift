@@ -20,6 +20,8 @@ final class AppModel: ObservableObject {
     // Jog / spindle / probe
     @Published var jogStep: Double = 1.0
     @Published var continuousJogMode = false
+    /// True only while a continuous jog button is physically held (P0-2/P0-8).
+    @Published var continuousJogActive = false
     @Published var spindleRPM: Double = 12000
     @Published var spindleRunning = false
     @Published var probeStartZ: Double = -5
@@ -92,8 +94,12 @@ final class AppModel: ObservableObject {
         c.onStatus = { [weak self] s in
             Task { @MainActor in
                 self?.status = s
-                // real spindle state from the machine (M3 in G-code included)
-                self?.spindleRunning = s.spindleSpeed > 50
+                // Real spindle state — but ONLY when the sr profile actually
+                // delivered sps (Type 1/3 profiles may omit it; clobbering the
+                // flag would fake "spindle stopped" while cutting — review P0-4)
+                if s.raw["sps"] != nil {
+                    self?.spindleRunning = s.spindleSpeed > 50
+                }
                 self?.updateSleepLock()
             }
         }
@@ -173,6 +179,13 @@ final class AppModel: ObservableObject {
         return nil
     }
 
+    /// Whether the connected machine reports interlock/e-stop telemetry.
+    /// Type 1 (AVR) profiles may omit it — the UI must show "N/A" instead of
+    /// a false green "Cover Closed" (review P0-4).
+    var coverTelemetryAvailable: Bool {
+        controller?.safetyTelemetrySeen ?? false
+    }
+
     // MARK: Work Origin Zeroing (G10 L2, §6.3)
 
     /// Active WCS from `sr.coor` (1–6 → G54–G59). coor==0 (G53) falls back to
@@ -204,6 +217,13 @@ final class AppModel: ObservableObject {
     // Start/stop are serialized on the main actor so a feedhold can never
     // overtake its own jog command (review P0-3).
 
+    /// Buttons stay live while a continuous jog is in progress even though
+    /// stat == .jog flips motionAllowed (review P0-8).
+    var jogGestureEnabled: Bool {
+        motionAllowed || (continuousJogActive && connected &&
+                          flags.homed && !flags.interlock && !flags.estop && !flags.escRebooting)
+    }
+
     func jog(axis: String, direction: Double) {
         guard motionAllowed, let c = controller else { return }
         let cur: Double
@@ -230,14 +250,22 @@ final class AppModel: ObservableObject {
         catch { appendLog("jog blocked: \(error)", received: false) }
     }
 
+    func beginContinuousJog() { continuousJogActive = true }
+
     /// Feedhold + planner flush — cleanly ends a jog cycle (never leaves the
-    /// machine parked in Hold).
-    func stopJog() { controller?.stopJogNow() }
+    /// machine parked in Hold). Only meaningful while a jog is active; the
+    /// focus-loss handler gates on `continuousJogActive` (review P0-2).
+    func stopJog() {
+        guard continuousJogActive else { return }
+        continuousJogActive = false
+        controller?.stopJogNow()
+    }
 
     // MARK: Spindle, Homing & Probing
 
     func spindleToggle() {
         guard let c = controller else { return }
+        defer { updateSleepLock() }
         if spindleRunning {
             c.spindleOff()
             spindleRunning = false
@@ -255,8 +283,12 @@ final class AppModel: ObservableObject {
         guard let c = controller else { return }
         do {
             try c.home { [weak self] in
-                Task { @MainActor in self?.appendLog("homing complete", received: false) }
+                Task { @MainActor in
+                    self?.appendLog("homing complete", received: false)
+                    self?.updateSleepLock()
+                }
             }
+            updateSleepLock()
         } catch {
             appendLog("home blocked: \(error)", received: false)
         }
@@ -265,9 +297,11 @@ final class AppModel: ObservableObject {
     func probeZ() {
         guard motionAllowed, let c = controller else { return }
         probing = true
+        updateSleepLock()
         c.probeZ(startZ: probeStartZ, distance: probeDistance, speed: probeSpeed) { [weak self] result in
             Task { @MainActor in
                 self?.probing = false
+                self?.updateSleepLock()
                 switch result {
                 case .success(let z):
                     self?.lastProbeZ = z
@@ -333,6 +367,15 @@ final class AppModel: ObservableObject {
         }
         if p.maxRequestedRPM > maxRPM {
             issues.append("file requests S\(p.maxRequestedRPM) — above this machine's \(maxRPM) RPM limit")
+        }
+        // soft-limit pre-flight: toolpath bounds + work origin must fit travel
+        let w = workOrigin
+        let bmin = SIMD3(p.bounds.min.x + w.x, p.bounds.min.y + w.y, p.bounds.min.z + w.z)
+        let bmax = SIMD3(p.bounds.max.x + w.x, p.bounds.max.y + w.y, p.bounds.max.z + w.z)
+        if bmax.x > limits.max.x + 0.001 || bmin.x < limits.min.x - 0.001 ||
+           bmax.y > limits.max.y + 0.001 || bmin.y < limits.min.y - 0.001 ||
+           bmax.z > limits.max.z + 0.001 || bmin.z < limits.min.z - 0.001 {
+            issues.append("toolpath bounds exceed machine travel (X \(String(format: "%.1f", bmin.x))…\(String(format: "%.1f", bmax.x)), Y \(String(format: "%.1f", bmin.y))…\(String(format: "%.1f", bmax.y)))")
         }
         return issues
     }

@@ -65,7 +65,8 @@ public struct NCTemplates {
         if d == d.rounded(.towardZero) && abs(d) < 1e15 { return String(Int(d)) }
         return String(format: "%.3f", d)
             .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\.$"#, with: "")
+            .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "^-0$", with: "0", options: .regularExpression)
     }
 
     /// ProbeCycleStart.nc — relative G38.2 probe.
