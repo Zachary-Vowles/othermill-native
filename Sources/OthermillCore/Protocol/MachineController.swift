@@ -348,14 +348,11 @@ public final class MachineController: @unchecked Sendable {
             completion?(.failure(CoreError.unsupported("job already streaming")))
             return
         }
-        // Modal enforcement (review P0-5): metric + absolute unless the file
-        // declares inch mode — TOKEN-based, not substring (a comment like
-        // "(NOT G20)" must not flip units; round-2 review P0-2)
-        let declaresInches = lines.contains {
-            GCodeParser.tokenize($0.uppercased()).contains { $0.0 == "G" && $0.1 == 20 }
-        }
-        var program: [String] = []
-        if !declaresInches { program.append("G21 G90") } else { program.append("G90") }
+        // Modal enforcement: ALWAYS start in metric + absolute — the preview
+        // parser also starts in mm, so hardware and preview stay consistent;
+        // an explicit G20 inside the file switches units at that exact line
+        // (round-3 review P1-1)
+        var program: [String] = ["G21 G90"]
         program += lines
         program.append("M5")   // never leave the spindle spinning after a job
         program.append("G90")
@@ -366,6 +363,8 @@ public final class MachineController: @unchecked Sendable {
         totalStreamLines = program.count
         sentStreamLines = 0
         flow.killFlag = false
+        haltWork?.cancel()   // a stale delayed M5 must never fire mid-cut (round-3 P0-1)
+        haltWork = nil
         queue.append(contentsOf: program.map { ($0, Self.classify($0)) })
         lock.unlock()
         onStreamProgress?(0, program.count)
@@ -569,7 +568,7 @@ public final class MachineController: @unchecked Sendable {
         if let prb = J.object(obj, "prb") {
             processProbe(prb)
         }
-        if let qr = (obj["qr"] as? NSNumber)?.intValue {
+        if let qr = J.int(obj, "qr", in: 0...64) {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
             lock.unlock()
@@ -627,8 +626,11 @@ public final class MachineController: @unchecked Sendable {
         if r.keys.contains(where: { $0.hasPrefix("jid") }) {
             let words = ["jida", "jidb", "jidc", "jidd"].compactMap { key -> String? in
                 guard let d = J.number(r, key), d.isFinite else { return nil }
-                let bits = d.bitPattern
-                return String(UInt64(bits), radix: 16)
+                // firmware stores raw uint32 words in float slots: recover via
+                // Float.bitPattern (review round-3 P1-5)
+                let f = Float(d)
+                guard f.isFinite else { return nil }
+                return String(UInt32(bitPattern: Int32(bitPattern: f.bitPattern)), radix: 16)
             }
             if words.count == 4 {
                 lock.lock()
@@ -988,6 +990,10 @@ public final class MachineController: @unchecked Sendable {
         guard rpm > 0, rpm <= maxRPM else {
             throw CoreError.unsupported("RPM \(rpm) outside 1…\(maxRPM) for this machine")
         }
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = nil
+        lock.unlock()
         enqueue([("G21", .gcode), ("M3 S\(rpm)", .gcode)])
     }
     public func spindleOff() {
@@ -1053,6 +1059,10 @@ public final class MachineController: @unchecked Sendable {
         guard valid else { throw CoreError.unsupported("machine travel limits not loaded yet — run Read settings") }
         let lims = lock.withLock { limits }
         updateFlags { $0.homed = false }
+        lock.lock()
+        haltWork?.cancel()
+        haltWork = nil
+        lock.unlock()
         var lines: [String] = []
         lines.append("M5")            // spindle off before any staging motion
         lines.append("(homing)")
@@ -1097,7 +1107,7 @@ public final class MachineController: @unchecked Sendable {
         lines.append(String(format: "G53 G0 Z%.3f", startZ))       // setup rapid to probe height
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
         // retract clamped to Z travel (round-2 review P1-4)
-        let retract = min(2.0, max(0.5, lims.max.z - startZ))
+        let retract = min(2.0, max(0.0, lims.max.z - startZ))
         let v1 = machine.type == .avrFTDI
         lines.append(contentsOf: templates.probeCycleFinish(
             v1ReprobeRetract: nil,        // V1: skip the slow second probe (no dual-probe race)
@@ -1115,6 +1125,8 @@ public final class MachineController: @unchecked Sendable {
             }
         }
         probeTarget = MachinePosition(x: 0, y: 0, z: startZ + distance)
+        haltWork?.cancel()   // no stale M5 during a probe (round-3 P0-1)
+        haltWork = nil
         lock.unlock()
         // watchdog: a missed prb report must not leave the UI probing forever
         // (travel time + generous margin) (review P1-4.2)
@@ -1148,7 +1160,7 @@ public final class MachineController: @unchecked Sendable {
         if f.interlock { throw CoreError.interlockOpen }
         if f.escRebooting { throw CoreError.estopActive }
         if f.initializing { throw CoreError.unsupported("machine is initializing") }
-        if initFailed { throw CoreError.unsupported("machine identity not confirmed") }
+        if lock.withLock({ initFailed }) { throw CoreError.unsupported("machine identity not confirmed") }
         if !f.homed { throw CoreError.notHomed }
         if !f.idle { throw CoreError.unsupported("machine is moving — wait for idle") }
         if f.alarmed { throw CoreError.unsupported("machine is in alarm") }
@@ -1170,7 +1182,8 @@ public final class MachineController: @unchecked Sendable {
         } else {
             sendLineRaw("%\n")
         }
-        port.drain()
+        // NOTE: no tcdrain here — it can block ioQueue indefinitely on a
+        // stalled CDC device and starve a later E-Stop write (round-3 P0-2)
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let f = self.flagsSnapshot()

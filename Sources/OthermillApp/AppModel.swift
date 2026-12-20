@@ -522,9 +522,19 @@ final class AppModel: ObservableObject {
             proc.standardError = pipe
             do {
                 try proc.run()
-                // drain BEFORE waitUntilExit — >64 KB of output would deadlock
-                // the pipe otherwise (review P1-6.2)
-                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                // drain BEFORE waitUntilExit (pipe deadlock) — bounded at 1 MB
+                // (review round-3 P1-4)
+                var collected = Data()
+                let h = pipe.fileHandleForReading
+                while collected.count < 1_000_000 {
+                    let chunk = h.availableData
+                    if chunk.isEmpty { break }
+                    collected.append(chunk)
+                }
+                if collected.count >= 1_000_000 {
+                    proc.terminate()   // pathological output — stop the tool
+                }
+                let out = String(data: collected, encoding: .utf8) ?? ""
                 proc.waitUntilExit()
                 let ok = proc.terminationStatus == 0
                 await MainActor.run { [weak self] in

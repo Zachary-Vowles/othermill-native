@@ -249,8 +249,9 @@ public final class PosixSerialPort: @unchecked Sendable {
     /// Flush TX only — used BEFORE writing halt bytes so the halt itself is
     /// never discarded (review P0-1.1).
     public func flushTX() {
+        // NOTE: the software RX buffer is intentionally NOT cleared here —
+        // pump() may hold partial valid frames (round-3 review P2-1)
         stateLock.lock()
-        buffer.removeAll(keepingCapacity: true)
         let isClosed = closed
         stateLock.unlock()
         guard !isClosed else { return }

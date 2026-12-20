@@ -40,5 +40,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+codesign --force --sign - --options runtime "$APP"
 echo "Built $APP (drag to /Applications or run: open $APP)"
