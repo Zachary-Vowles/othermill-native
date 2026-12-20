@@ -35,7 +35,13 @@ func findMachine() throws -> DiscoveredMachine {
 }
 
 func makeController(_ machine: DiscoveredMachine) -> MachineController {
-    let templates = try! NCTemplates()
+    let templates: NCTemplates
+    do {
+        templates = try NCTemplates()
+    } catch {
+        FileHandle.standardError.write("fatal: \(error)\n".data(using: .utf8)!)
+        exit(2)
+    }
     let c = MachineController(machine: machine, templates: templates)
     c.onLog = { line, received in
         print(received ? "» \(line)" : "« \(line)")
@@ -132,10 +138,15 @@ case "home":
     DispatchQueue.global().async {
         Thread.sleep(forTimeInterval: 3.0)
         print("homing…")
-        c.home {
-            print("homing cycle complete (homed flag set)")
-            Thread.sleep(forTimeInterval: 1.0)
-            c.disconnect()
+        do {
+            try c.home {
+                print("homing cycle complete (homed flag set)")
+                Thread.sleep(forTimeInterval: 1.0)
+                c.disconnect()
+                semaphore.signal()
+            }
+        } catch {
+            print("home refused: \(error)")
             semaphore.signal()
         }
     }
@@ -172,7 +183,12 @@ case "spindle":
         Thread.sleep(forTimeInterval: 3.0)
         if let rpm = Int(what) {
             print("spindle on @ \(rpm) rpm")
-            c.spindleOn(rpm: rpm)
+            do { try c.spindleOn(rpm: rpm) } catch {
+                print("spindle refused: \(error)")
+                c.disconnect()
+                semaphore.signal()
+                return
+            }
             Thread.sleep(forTimeInterval: 3.0)
             print("spindle off")
             c.spindleOff()

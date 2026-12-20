@@ -48,13 +48,23 @@ public struct NCTemplates {
         render("Jog", ["axis": .string(axis), "pos": .double(pos)])
     }
 
+    /// SetWorkOrigin — G10 L2 with only the axes provided.
+    /// Built directly (not from the template): `SetWorkOrigin.nc` cannot express
+    /// optional axis words, and bare `X Y Z` tokens are a G-code syntax error.
     public func setWorkOrigin(coord: Int, x: Double?, y: Double?, z: Double?) -> [String] {
-        render("SetWorkOrigin", [
-            "coord": .int(coord),
-            "x": x.map { .double($0) } ?? .string(""),
-            "y": y.map { .double($0) } ?? .string(""),
-            "z": z.map { .double($0) } ?? .string("")
-        ])
+        var parts = ["G10 L2 P\(coord)"]
+        if let x { parts.append("X\(fmt(x))") }
+        if let y { parts.append("Y\(fmt(y))") }
+        if let z { parts.append("Z\(fmt(z))") }
+        guard parts.count > 1 else { return [] }
+        return [parts.joined(separator: " ")]
+    }
+
+    private func fmt(_ d: Double) -> String {
+        if d == d.rounded(.towardZero) && abs(d) < 1e15 { return String(Int(d)) }
+        return String(format: "%.3f", d)
+            .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\.$"#, with: "")
     }
 
     /// ProbeCycleStart.nc — relative G38.2 probe.

@@ -48,6 +48,9 @@ public final class MachineController: @unchecked Sendable {
     public var onFlagsChanged: ((MachineFlags) -> Void)?
     public var onStatus: ((StatusReport) -> Void)?
     public var onLog: ((String, Bool) -> Void)?   // (line, isReceived)
+    public var onStreamProgress: ((Int, Int) -> Void)?  // (sentLines, totalLines)
+    private var totalStreamLines = 0
+    private var sentStreamLines = 0
 
     public init(machine: DiscoveredMachine, templates: NCTemplates) {
         self.machine = machine
@@ -132,6 +135,7 @@ public final class MachineController: @unchecked Sendable {
     /// Stream a G-code program (lines already normalized).
     public func runProgram(_ lines: [String], completion: ((Result<Void, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
+        do { try guardSafeToMove() } catch { completion?(.failure(error)); return }
         lock.lock()
         if streaming {
             lock.unlock()
@@ -140,8 +144,12 @@ public final class MachineController: @unchecked Sendable {
         }
         streaming = true
         streamFinished = completion
+        totalStreamLines = lines.count
+        sentStreamLines = 0
+        flow.killFlag = false
         queue.append(contentsOf: lines.map { ($0, Self.classify($0)) })
         lock.unlock()
+        onStreamProgress?(0, lines.count)
         pump()
     }
 
@@ -166,6 +174,13 @@ public final class MachineController: @unchecked Sendable {
         guard isConnected else { return }
         while true {
             lock.lock()
+            // Abort immediately if a safety interlock trips mid-stream (§7.3)
+            if streaming, flow.killFlag == false,
+               flags.interlock || flags.estop || flags.escRebooting {
+                lock.unlock()
+                cancel(retractZ: false, reason: .safetyStop)
+                return
+            }
             guard !queue.isEmpty else {
                 let wasStreaming = streaming
                 let finished = streamFinished
@@ -181,7 +196,14 @@ public final class MachineController: @unchecked Sendable {
             let verdict = flow.canSend(line, type: type)
             if verdict == 0 {
                 queue.removeFirst()
-                lock.unlock()
+                if streaming, type != .comment {
+                    sentStreamLines += 1
+                    let sent = sentStreamLines, total = totalStreamLines
+                    lock.unlock()
+                    onStreamProgress?(sent, total)
+                } else {
+                    lock.unlock()
+                }
                 writeLine(line, type: type)
             } else if verdict == -5 {
                 // consumed locally (comment)
@@ -211,6 +233,17 @@ public final class MachineController: @unchecked Sendable {
         flow.didSend(payload, type: type)
         lock.unlock()
         log(payload, received: false)
+        // `%` boundary: the original app dumps buffers, arms a kill-flag and
+        // resumes (finishFlush) 1 s later (§5.3)
+        if payload.contains("%") {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.isConnected else { return }
+                self.lock.lock()
+                self.flow.killFlag = false
+                self.lock.unlock()
+                self.pump()
+            }
+        }
     }
 
     // MARK: - Receive path (§5.2)
@@ -257,7 +290,9 @@ public final class MachineController: @unchecked Sendable {
         if J.string(r, "msg") != nil && code == 3 { code = 0 }
         // sys → firmware version
         if let sys = J.object(r, "sys"), let fb = J.number(sys, "fb") {
+            lock.lock()
             firmwareVersion = fb
+            lock.unlock()
         }
         // axis config → soft limits ({"x":{...,"max":110,"min":-110,...}})
         readAxisConfig(r, axisKey: "x", apply: { self.limits.min.x = $0; self.limits.max.x = $1 })
@@ -285,8 +320,11 @@ public final class MachineController: @unchecked Sendable {
             }
         }
         // init completion: once the sr:null / fxa reads come back we consider init done
-        if initWasRunning && (r.keys.contains("sr") || r.keys.contains("fxa") || r.keys.contains("udd")) {
-            initWasRunning = false
+        lock.lock()
+        let wasInit = initWasRunning
+        initWasRunning = wasInit && false
+        lock.unlock()
+        if wasInit && (r.keys.contains("sr") || r.keys.contains("fxa") || r.keys.contains("udd")) {
             updateFlags { $0.initializing = false }
             event("initialized")
             fireOnce("initialized")
@@ -330,16 +368,26 @@ public final class MachineController: @unchecked Sendable {
         lock.unlock()
         onStatus?(s)
 
-        // safety fields (§5.2)
+        // safety fields (§5.2) — abort any active stream the instant the
+        // cover opens or the e-stop trips
+        let wasStreaming = lock.withLock { streaming }
+        var safetyTripped = false
         if let ilck = J.number(sr, "ilck") {
-            updateFlags { $0.interlock = (ilck != 0) }
+            let open = (ilck != 0)
+            updateFlags { $0.interlock = open }
+            safetyTripped = safetyTripped || (open && wasStreaming)
         }
-        if let safe = J.number(sr, "safe"), sr["safe"] != nil, !(safe.isNaN) {
+        if sr["safe"] != nil, let safe = J.number(sr, "safe"), !safe.isNaN {
             let bits = Int(safe)
+            let open = (bits & 0x1) != 0   // 0x1 = INTERLOCK OPEN
             updateFlags {
-                $0.interlock = (bits & 0x1) != 0   // 0x1 = INTERLOCK OPEN
+                $0.interlock = open
                 $0.escRebooting = (bits & 0x2) != 0 // app maps ESC offline → rebooting
             }
+            safetyTripped = safetyTripped || (open && wasStreaming)
+        }
+        if safetyTripped {
+            cancel(retractZ: false, reason: .safetyStop)
         }
         if let estpRaw = sr["estp"], let estp = (estpRaw as? NSNumber)?.intValue {
             processEstop(estp)
@@ -438,14 +486,14 @@ public final class MachineController: @unchecked Sendable {
     public func resume() { sendLineRaw("~\n") }
 
     /// PostCancel.nc (§4.5/§6): spindle off + optional retract, after queue flush.
-    public func cancel(retractZ: Bool = true) {
-        flushJobQueue()
+    public func cancel(retractZ: Bool = true, reason: CoreError = .estopActive) {
+        flushJobQueue(reason: reason)
         port.flushData()
         lock.lock(); flow.clearFlowControlState(); lock.unlock()
         enqueue(templates.postCancel(retractZ: retractZ).map { ($0, LineType.gcode) })
     }
 
-    public func flushJobQueue() {
+    public func flushJobQueue(reason: CoreError = .estopActive) {
         lock.lock()
         queue.removeAll()
         let wasStreaming = streaming
@@ -453,7 +501,7 @@ public final class MachineController: @unchecked Sendable {
         let finished = streamFinished
         streamFinished = nil
         lock.unlock()
-        if wasStreaming { finished?(.failure(CoreError.estopActive)) }
+        if wasStreaming { finished?(.failure(reason)) }
     }
 
     private func sendLineRaw(_ line: String) {
@@ -474,8 +522,9 @@ public final class MachineController: @unchecked Sendable {
         enqueue(templates.setCachedToolOffset(offset).map { ($0, LineType.gcode) })
     }
 
-    /// Spindle (§6.1).
-    public func spindleOn(rpm: Int) {
+    /// Spindle (§6.1) — gated on the full safety state.
+    public func spindleOn(rpm: Int) throws {
+        try guardSafeToMove()
         enqueue([("M3 S\(rpm)", .gcode)])
     }
     public func spindleOff() {
@@ -509,8 +558,13 @@ public final class MachineController: @unchecked Sendable {
     }
 
     /// Homing (§6.2): M30 / G28.3 staging / G28.2 seek / S1200 / M00.
-    public func home(completion: (() -> Void)? = nil) {
-        guard isConnected else { completion?(); return }
+    /// Allowed while unhomed (that is its purpose) but refused on estop/interlock.
+    public func home(completion: (() -> Void)? = nil) throws {
+        let f = lock.withLock { flags }
+        guard f.connected else { throw CoreError.machineNotConnected }
+        guard !f.estop else { throw CoreError.estopActive }
+        guard !f.interlock else { throw CoreError.interlockOpen }
+        guard !f.escRebooting else { throw CoreError.estopActive }
         let lims = lock.withLock { limits }
         var lines: [String] = []
         lines.append("(homing)")
@@ -532,10 +586,11 @@ public final class MachineController: @unchecked Sendable {
         lock.lock(); onceHandlers.append((name, cb)); lock.unlock()
     }
 
-    /// G38.2 Z-probe (§6.4): start + finish macros.
+    /// G38.2 Z-probe (§6.4): start + finish macros — full safety gating.
     public func probeZ(startZ: Double, distance: Double = -100, speed: Double = 100,
                        completion: ((Result<Double, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
+        do { try guardSafeToMove() } catch { completion?(.failure(error)); return }
         var lines: [String] = []
         lines.append(String(format: "G53 G0 Z%.3f", startZ)) // setup rapid to probe height
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))

@@ -48,8 +48,10 @@ public enum GCodeParser {
                 line.removeSubrange(o...c)
             }
             let t = line.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { continue }
-            p.streamableLines.append(rawLine)
+            if t.isEmpty || t == "%" { continue }
+            // stream the stripped command (comments stripped above) so long
+            // parenthetical comments cannot overflow the 255-byte RX buffer
+            p.streamableLines.append(t)
 
             let upper = t.uppercased()
             let words = tokenize(upper)

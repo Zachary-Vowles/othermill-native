@@ -54,7 +54,13 @@ do {
     checkEqual(t.postCancel(retractZ: false), ["M5"], "post cancel (no retract)")
 
     checkEqual(t.setWorkOrigin(coord: 4, x: 1.5, y: 2, z: 3.25),
-               ["G10 L2 P4 X1.5 Y2 Z3.25"], "set work origin")
+               ["G10 L2 P4 X1.5 Y2 Z3.25"], "set work origin (all axes)")
+    checkEqual(t.setWorkOrigin(coord: 1, x: nil, y: nil, z: -5.0),
+               ["G10 L2 P1 Z-5"], "set work origin (Z only, no bare X/Y)")
+    checkEqual(t.setWorkOrigin(coord: 2, x: 10, y: nil, z: nil),
+               ["G10 L2 P2 X10"], "set work origin (X only)")
+    checkEqual(t.setWorkOrigin(coord: 1, x: nil, y: nil, z: nil),
+               [], "set work origin (no axes → empty)")
 
     checkEqual(t.refreshStatus,
                [#"{"rx":""}"#, #"{"sr":""}"#, #"{"qr":""}"#, #"{"hom":""}"#], "refresh status macro")
@@ -120,6 +126,20 @@ checkEqual(MachineController.classify("G0 Z5"), .motion, "G0 = motion")
 checkEqual(MachineController.classify("M3 S10000"), .gcode, "M3 = gcode")
 checkEqual(MachineController.classify("(comment)"), .comment, "paren = comment")
 checkEqual(MachineController.classify(""), .comment, "empty = comment")
+
+print("== GCode parsing (comment stripping, % skip) ==")
+do {
+    let src = """
+    %
+    (this is a very long parenthetical comment that would eat RX buffer bytes) 
+    G1 X10 Y10 F100 ; trailing comment
+    %
+    """
+    let p = GCodeParser.parse(src)
+    checkEqual(p.streamableLines, ["G1 X10 Y10 F100"], "comments & % stripped from stream")
+    checkEqual(p.segments.count, 1, "one motion segment parsed")
+    check(!p.segments[0].rapid, "G1 is a cut move")
+}
 
 print("== VID/PID table ==")
 checkEqual(MachineDiscovery.tinyGType(vid: 0x1D50, pid: 0x606D, registryPath: ""), .armOpenMoko,

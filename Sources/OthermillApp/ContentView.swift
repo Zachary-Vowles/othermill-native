@@ -1,329 +1,619 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import OthermillCore
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @State private var selectedTab: InspectorTab = .control
     @State private var logFilter = ""
+    @State private var isDropTargeted = false
+
+    enum InspectorTab: String, CaseIterable {
+        case control = "Control"
+        case job = "Job & PCB"
+        case console = "Console"
+    }
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 10) {
-                connectionPanel
-                droPanel
-                safetyPanel
-                jogPanel
-                spindlePanel
-                probePanel
-                Spacer()
+        VStack(spacing: 0) {
+            topStatusBar
+            if let reason = model.motionLockReason {
+                lockoutBanner(reason)
             }
-            .padding(10)
-            .frame(minWidth: 360, maxWidth: 420)
-
-            VStack(spacing: 10) {
-                toolpathPanel
-                streamPanel
-                PCBPanel(model: model)
-                logPanel
+            Divider()
+            HStack(spacing: 0) {
+                viewportCanvas
+                Divider()
+                rightInspector
+                    .frame(width: 370)
+                    .background(Color(nsColor: .windowBackgroundColor))
             }
-            .padding(10)
-            .frame(minWidth: 700)
         }
         .sheet(isPresented: $model.openGCodePanel) {
             GCodeOpenView(model: model)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 1180, minHeight: 720)
     }
 
-    // MARK: Connection
+    // MARK: - Top Status Toolbar
 
-    private var connectionPanel: some View {
-        GroupBox("Machine") {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Picker("Device", selection: $model.selectedMachine) {
-                        if model.machines.isEmpty {
-                            Text("none found").tag(DiscoveredMachine?.none)
-                        }
-                        ForEach(model.machines, id: \.deviceKey) { m in
-                            Text("\(m.productName.isEmpty ? "Othermill" : m.productName) — \(m.controlPort)")
-                                .tag(DiscoveredMachine?.some(m))
-                        }
+    private var topStatusBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu").foregroundStyle(.secondary)
+                Picker("Machine", selection: $model.selectedMachine) {
+                    if model.machines.isEmpty {
+                        Text("No Othermill detected").tag(DiscoveredMachine?.none)
                     }
-                    Button { model.refreshMachines() } label: { Image(systemName: "arrow.clockwise") }
+                    ForEach(model.machines, id: \.deviceKey) { m in
+                        Text("\(m.productName.isEmpty ? "Othermill Pro" : m.productName) (\(m.controlPort.replacingOccurrences(of: "/dev/", with: "")))")
+                            .tag(DiscoveredMachine?.some(m))
+                    }
                 }
-                HStack {
-                    if model.connected {
-                        Button("Disconnect", action: model.disconnect).foregroundStyle(.red)
-                    } else {
-                        Button("Connect") { model.connect() }
-                            .disabled(model.selectedMachine == nil)
-                    }
-                    Button("Read settings") { model.readMachineSettings() }
-                        .disabled(!model.connected)
-                    if model.firmwareVersion > 0 {
-                        Text(String(format: "fw %.2f", model.firmwareVersion)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Circle().fill(model.connected ? .green : .gray).frame(width: 10, height: 10)
+                .labelsHidden()
+                .frame(width: 240)
+
+                Button(action: model.refreshMachines) { Image(systemName: "arrow.clockwise") }
+                    .help("Scan USB ports")
+
+                if model.connected {
+                    Button("Disconnect", action: model.disconnect).buttonStyle(.bordered)
+                } else {
+                    Button("Connect", action: model.connect)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.selectedMachine == nil)
                 }
             }
-            .padding(4)
-        }
-    }
 
-    // MARK: DRO
+            Divider().frame(height: 20)
 
-    private var droPanel: some View {
-        GroupBox("Position (machine coords)") {
-            VStack(spacing: 4) {
-                droRow("X", model.status.mpos.x)
-                droRow("Y", model.status.mpos.y)
-                droRow("Z", model.status.mpos.z)
-                HStack {
-                    Text(String(format: "stat: %d (%@)", model.status.stat.rawValue,
-                                model.status.stat.description)).font(.caption)
-                    Spacer()
-                    Text(String(format: "feed %.0f", model.status.feed)).font(.caption)
+            HStack(spacing: 8) {
+                statusPill(
+                    title: model.flags.interlock ? "Cover Open" : "Cover Closed",
+                    systemImage: model.flags.interlock ? "lock.open.fill" : "lock.fill",
+                    ok: model.connected && !model.flags.interlock,
+                    warn: model.flags.interlock
+                )
+                statusPill(
+                    title: model.flags.homed ? "Homed" : "Unhomed",
+                    systemImage: "scope",
+                    ok: model.connected && model.flags.homed,
+                    warn: model.connected && !model.flags.homed
+                )
+                statusPill(
+                    title: model.connected ? model.status.stat.description : "Offline",
+                    systemImage: "waveform.path.ecg",
+                    ok: model.connected && !model.flags.estop,
+                    warn: model.flags.estop
+                )
+                if model.firmwareVersion > 0 {
+                    Text(String(format: "fw %.2f", model.firmwareVersion))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                .foregroundStyle(.secondary)
             }
-            .padding(4)
-            .font(.system(.body, design: .monospaced))
+
+            Spacer()
+
+            Button(action: model.cancelStream) {
+                Label("EMERGENCY STOP", systemImage: "octagon.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(!model.connected)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 
-    private func droRow(_ axis: String, _ v: Double) -> some View {
-        HStack {
-            Text(axis).bold().frame(width: 20)
-            Text(String(format: "%8.3f", v))
-                .frame(maxWidth: .infinity, alignment: .trailing)
+    private func statusPill(title: String, systemImage: String, ok: Bool, warn: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage).font(.caption2)
+            Text(title).font(.caption.weight(.medium))
         }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(
+            Capsule().fill(
+                warn ? Color.orange.opacity(0.2) :
+                ok ? Color.green.opacity(0.16) : Color.secondary.opacity(0.12)
+            )
+        )
+        .foregroundStyle(warn ? .orange : (ok ? .green : .secondary))
     }
 
-    // MARK: Safety
+    private func lockoutBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(text).font(.caption.weight(.medium))
+            Spacer()
+            if model.connected && !model.flags.homed && !model.flags.interlock && !model.flags.estop {
+                Button("Home Axes Now", action: model.home)
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.14))
+    }
 
-    private var safetyPanel: some View {
-        GroupBox("Safety") {
-            HStack(spacing: 14) {
-                indicator("Cover", !model.flags.interlock,
-                          okText: "closed", badText: "OPEN")
-                indicator("E-Stop", !model.flags.estop,
-                          okText: "ok", badText: "ACTIVE")
-                indicator("ESC", !model.flags.escRebooting,
-                          okText: "nominal", badText: "rebooting")
-                indicator("Homed", model.flags.homed,
-                          okText: "yes", badText: "no")
+    // MARK: - Hero 3D Viewport + Floating DRO HUD
+
+    private var viewportCanvas: some View {
+        ZStack {
+            ToolpathPreviewView(
+                segments: model.parsed?.segments ?? [],
+                bounds: model.parsed?.bounds,
+                limits: model.limits,
+                toolPosition: model.status.mpos,
+                cameraPreset: model.cameraPreset,
+                cameraTrigger: model.cameraTrigger
+            )
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleDrop(providers)
+            }
+
+            VStack {
+                HStack(alignment: .top) {
+                    droHUD
+                    Spacer()
+                    cameraControlsHUD
+                }
                 Spacer()
-                Button(role: .destructive) {
-                    model.cancelStream()
-                } label: {
-                    Label("STOP / Cancel", systemImage: "octagon.fill")
+                if let name = model.gcodeName, let p = model.parsed {
+                    jobFooterHUD(name: name, parsed: p)
                 }
-                .disabled(!model.connected)
             }
-            .padding(4)
+            .padding(14)
+
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                    .background(Color.accentColor.opacity(0.12))
+                    .padding(10)
+                    .overlay(
+                        Label("Drop G-code (.nc, .gcode, .tap) to load", systemImage: "arrow.down.doc.fill")
+                            .font(.headline)
+                            .padding(16)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var droHUD: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("WORK POSITION (G\(53 + model.activeCoordSystem))")
+                    .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Zero XY") { model.zeroXY() }
+                    .buttonStyle(.bordered).controlSize(.mini)
+                    .disabled(!model.connected)
+            }
+
+            droAxisRow(axis: "X", wpos: model.status.pos.x, mpos: model.status.mpos.x) { model.zeroAxis("x") }
+            droAxisRow(axis: "Y", wpos: model.status.pos.y, mpos: model.status.mpos.y) { model.zeroAxis("y") }
+            droAxisRow(axis: "Z", wpos: model.status.pos.z, mpos: model.status.mpos.z) { model.zeroAxis("z") }
+
+            Divider()
+            HStack {
+                Text(String(format: "Feed: %.0f mm/min", model.status.feed))
+                Spacer()
+                Text(String(format: "Spindle: %.0f RPM", model.status.spindleSpeed))
+            }
+            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(width: 265)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.12), lineWidth: 1))
+    }
+
+    private func droAxisRow(axis: String, wpos: Double, mpos: Double, onZero: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(axis)
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary).frame(width: 16)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(String(format: "%8.3f", wpos))
+                    .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                Text(String(format: "M %7.3f", mpos))
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+
+            Button("Zero", action: onZero)
+                .buttonStyle(.bordered).controlSize(.mini)
+                .disabled(!model.connected)
         }
     }
 
-    private func indicator(_ name: String, _ ok: Bool, okText: String, badText: String) -> some View {
-        VStack(spacing: 2) {
-            Circle().fill(ok ? .green : .orange).frame(width: 12, height: 12)
-            Text(name).font(.caption2)
-            Text(ok ? okText : badText).font(.caption2).foregroundStyle(.secondary)
+    private var cameraControlsHUD: some View {
+        HStack(spacing: 6) {
+            Button("Top") { model.setCamera(.top) }
+            Button("Iso") { model.setCamera(.isometric) }
+            Button("Fit") { model.setCamera(.fit) }
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .padding(6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func jobFooterHUD(name: String, parsed: ParsedProgram) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "doc.text.fill").foregroundStyle(Color.accentColor)
+            Text(name).font(.caption.weight(.semibold))
+            Text(String(format: "Bounds: X %.1f…%.1f  Y %.1f…%.1f mm",
+                        parsed.bounds.min.x, parsed.bounds.max.x,
+                        parsed.bounds.min.y, parsed.bounds.max.y))
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Spacer()
+            Text("\(parsed.segments.count) moves").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Tabbed Right Inspector
+
+    private var rightInspector: some View {
+        VStack(spacing: 0) {
+            Picker("Inspector", selection: $selectedTab) {
+                ForEach(InspectorTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .padding(12)
+
+            Divider()
+
+            switch selectedTab {
+            case .control:
+                ScrollView {
+                    VStack(spacing: 14) { jogCard; probeCard; spindleCard }
+                        .padding(14)
+                }
+            case .job:
+                ScrollView {
+                    VStack(spacing: 14) { jobRunCard; PCBPanel(model: model) }
+                        .padding(14)
+                }
+            case .console:
+                consoleTab
+            }
         }
     }
 
-    // MARK: Jog (§6.5 — {"jog<axis>":<machine-coord target>})
+    // MARK: Tab 1: Control
 
-    private var jogPanel: some View {
-        GroupBox("Jog") {
-            VStack(spacing: 8) {
+    private var jogCard: some View {
+        GroupBox {
+            VStack(spacing: 12) {
+                HStack {
+                    Label("Axis Jogging", systemImage: "dpad.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("Home Axes", action: model.home)
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(!model.connected || !model.flags.idle)
+                }
+
                 Picker("Step", selection: $model.jogStep) {
-                    ForEach([0.1, 0.5, 1.0, 5.0, 10.0], id: \.self) { Text(String(format: "%.1f mm", $0)).tag($0) }
+                    ForEach([0.1, 0.5, 1.0, 5.0, 10.0], id: \.self) { step in
+                        Text(step < 1 ? String(format: "%.1f", step) : "\(Int(step)) mm").tag(step)
+                    }
                 }
                 .pickerStyle(.segmented)
-                HStack(spacing: 16) {
-                    ForEach(["x", "y", "z"], id: \.self) { axis in
-                        VStack(spacing: 4) {
-                            Text(axis.uppercased()).font(.caption).bold()
-                            if axis == "z" {
-                                jogButton("▲", axis: axis, dir: +1)
-                                jogButton("▼", axis: axis, dir: -1)
-                            } else {
-                                HStack(spacing: 4) {
-                                    jogButton("−", axis: axis, dir: -1)
-                                    jogButton("+", axis: axis, dir: +1)
-                                }
-                            }
+                .disabled(model.continuousJogMode)
+
+                Toggle("Hold-to-Jog Continuously", isOn: $model.continuousJogMode)
+                    .font(.caption).toggleStyle(.switch)
+
+                HStack(spacing: 20) {
+                    // XY Pad
+                    VStack(spacing: 6) {
+                        MomentaryJogButton(label: "Y+", icon: "chevron.up", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                            model.continuousJogMode ? model.jogTowardLimit(axis: "y", positive: true) : model.jog(axis: "y", direction: 1)
+                        } onRelease: { model.stopJog() }
+
+                        HStack(spacing: 6) {
+                            MomentaryJogButton(label: "X−", icon: "chevron.left", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                                model.continuousJogMode ? model.jogTowardLimit(axis: "x", positive: false) : model.jog(axis: "x", direction: -1)
+                            } onRelease: { model.stopJog() }
+
+                            Circle()
+                                .fill(Color.secondary.opacity(0.15))
+                                .frame(width: 44, height: 44)
+                                .overlay(Text("XY").font(.caption2.bold()).foregroundStyle(.secondary))
+
+                            MomentaryJogButton(label: "X+", icon: "chevron.right", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                                model.continuousJogMode ? model.jogTowardLimit(axis: "x", positive: true) : model.jog(axis: "x", direction: 1)
+                            } onRelease: { model.stopJog() }
+                        }
+
+                        MomentaryJogButton(label: "Y−", icon: "chevron.down", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                            model.continuousJogMode ? model.jogTowardLimit(axis: "y", positive: false) : model.jog(axis: "y", direction: -1)
+                        } onRelease: { model.stopJog() }
+                    }
+
+                    Divider().frame(height: 130)
+
+                    // Z Column
+                    VStack(spacing: 10) {
+                        Text("Z Height").font(.caption2.bold()).foregroundStyle(.secondary)
+                        MomentaryJogButton(label: "Z+", icon: "arrow.up", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                            model.continuousJogMode ? model.jogTowardLimit(axis: "z", positive: true) : model.jog(axis: "z", direction: 1)
+                        } onRelease: { model.stopJog() }
+
+                        MomentaryJogButton(label: "Z−", icon: "arrow.down", continuous: model.continuousJogMode, enabled: model.motionAllowed) {
+                            model.continuousJogMode ? model.jogTowardLimit(axis: "z", positive: false) : model.jog(axis: "z", direction: -1)
+                        } onRelease: { model.stopJog() }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .padding(6)
+        }
+    }
+
+    private var probeCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Z-Height Touch Probe", systemImage: "arrow.down.to.line")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let z = model.lastProbeZ {
+                        Text(String(format: "Last: %.3f mm", z))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("Position a conductive tool over the bare bed or copper board before probing.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                DisclosureGroup("Probe Parameters") {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Start Z").font(.caption).frame(width: 65, alignment: .leading)
+                            Slider(value: $model.probeStartZ, in: -15 ... 0, step: 0.5)
+                            Text(String(format: "%.1f", model.probeStartZ)).font(.caption.monospacedDigit()).frame(width: 38)
+                        }
+                        HStack {
+                            Text("Max Travel").font(.caption).frame(width: 65, alignment: .leading)
+                            Slider(value: $model.probeDistance, in: -120 ... -10, step: 5)
+                            Text(String(format: "%.0f", model.probeDistance)).font(.caption.monospacedDigit()).frame(width: 38)
+                        }
+                        HStack {
+                            Text("Speed").font(.caption).frame(width: 65, alignment: .leading)
+                            Slider(value: $model.probeSpeed, in: 20 ... 150, step: 10)
+                            Text(String(format: "%.0f", model.probeSpeed)).font(.caption.monospacedDigit()).frame(width: 38)
                         }
                     }
-                    VStack(spacing: 4) {
-                        Text("CONT").font(.caption).bold().foregroundStyle(.secondary)
-                        Button("X+") { model.jogTowardLimit(axis: "x", positive: true) }
-                            .disabled(!model.motionAllowed)
-                        Button("X−") { model.jogTowardLimit(axis: "x", positive: false) }
-                            .disabled(!model.motionAllowed)
+                    .padding(.top, 4)
+                }
+                .font(.caption)
+
+                HStack {
+                    Button(action: model.probeZ) {
+                        Label(model.probing ? "Probing…" : "Probe Z", systemImage: "arrow.down.to.line.compact")
+                            .frame(maxWidth: .infinity)
                     }
-                    VStack(spacing: 4) {
-                        Button("Hold") { model.stopJog() }
-                            .disabled(!model.connected)
-                        Button("Home") { model.home() }
-                            .disabled(!model.connected || model.flags.isMovingFlag)
-                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.motionAllowed || model.probing)
+
+                    Button("Set Z = 0", action: model.setWorkOriginZFromProbe)
+                        .buttonStyle(.bordered)
+                        .disabled(model.lastProbeZ == nil || !model.connected)
                 }
             }
-            .padding(4)
+            .padding(6)
         }
     }
 
-    private func jogButton(_ label: String, axis: String, dir: Double) -> some View {
-        Button(label) { model.jog(axis: axis, direction: dir) }
-            .disabled(!model.motionAllowed)
-            .frame(width: 44)
-    }
+    private var spindleCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Spindle", systemImage: "hurricane")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(model.spindleRPM)) RPM")
+                        .font(.subheadline.monospacedDigit().bold())
+                }
 
-    // MARK: Spindle (§6.1 — M3 S<rpm> / M5)
+                Slider(value: $model.spindleRPM, in: 5000 ... 27500, step: 500)
+                    .disabled(!model.connected || model.spindleRunning)
 
-    private var spindlePanel: some View {
-        GroupBox("Spindle") {
-            HStack {
-                Slider(value: $model.spindleRPM, in: 5000...18000, step: 500)
-                    .disabled(!model.connected)
-                Text("\(Int(model.spindleRPM)) rpm").monospacedDigit().frame(width: 90)
-                Button(model.spindleRunning ? "Stop (M5)" : "Start (M3)") { model.spindleToggle() }
-                    .disabled(!model.connected || !model.flags.homed)
+                HStack(spacing: 6) {
+                    ForEach([8000, 12000, 16500, 24000], id: \.self) { rpm in
+                        Button("\(rpm / 1000)k") { model.spindleRPM = Double(rpm) }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                            .disabled(model.spindleRunning)
+                    }
+                    Spacer()
+                    Button(action: model.spindleToggle) {
+                        Label(model.spindleRunning ? "Stop Spindle" : "Start Spindle",
+                              systemImage: model.spindleRunning ? "stop.fill" : "play.fill")
+                    }
                     .buttonStyle(.borderedProminent)
                     .tint(model.spindleRunning ? .red : .blue)
+                    .disabled(!model.spindleRunning && !model.motionAllowed)
+                }
             }
-            .padding(4)
+            .padding(6)
         }
     }
 
-    // MARK: Probe (§6.4 — G38.2)
+    // MARK: Tab 2: Job & PCB
 
-    private var probePanel: some View {
-        GroupBox("Z-Probe (G38.2)") {
-            VStack(spacing: 6) {
+    private var jobRunCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Start Z").frame(width: 60, alignment: .leading)
-                    Slider(value: $model.probeStartZ, in: -15...0, step: 0.5)
-                    Text(String(format: "%.1f", model.probeStartZ)).monospacedDigit().frame(width: 44)
-                }
-                HStack {
-                    Text("Distance").frame(width: 60, alignment: .leading)
-                    Slider(value: $model.probeDistance, in: -150 ... -20, step: 5)
-                    Text(String(format: "%.0f", model.probeDistance)).monospacedDigit().frame(width: 44)
-                }
-                HStack {
-                    Text("Speed").frame(width: 60, alignment: .leading)
-                    Slider(value: $model.probeSpeed, in: 20...200, step: 10)
-                    Text(String(format: "%.0f", model.probeSpeed)).monospacedDigit().frame(width: 44)
-                }
-                HStack {
-                    Button(model.probing ? "Probing…" : "Probe Z") { model.probeZ() }
-                        .disabled(!model.motionAllowed || model.probing)
-                    Button("Set Z origin from probe") { model.setWorkOriginZFromProbe() }
-                        .disabled(model.lastProbeZ == nil)
-                    if let z = model.lastProbeZ {
-                        Text(String(format: "touch Z=%.3f", z)).font(.caption).foregroundStyle(.secondary)
-                    }
+                    Label("Milling Job", systemImage: "play.rectangle.fill")
+                        .font(.subheadline.weight(.semibold))
                     Spacer()
-                }
-            }
-            .padding(4)
-        }
-    }
-
-    // MARK: Toolpath + stream
-
-    private var toolpathPanel: some View {
-        GroupBox("Toolpath — \(model.gcodeName ?? "no file")") {
-            VStack(spacing: 6) {
-                HStack {
                     Button("Open G-code…") { model.openGCodePanel = true }
-                    if let p = model.parsed {
-                        let boundsText = String(format: "%d moves · bounds X %.1f…%.1f Y %.1f…%.1f",
-                                                p.segments.count, p.bounds.min.x, p.bounds.max.x,
-                                                p.bounds.min.y, p.bounds.max.y)
-                        Text(boundsText).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+
+                if let tools = model.library?.tools {
                     Picker("Tool", selection: $model.selectedToolIndex) {
-                        ForEach(Array((model.library?.tools ?? []).enumerated()), id: \.offset) { i, t in
+                        ForEach(Array(tools.enumerated()), id: \.offset) { i, t in
                             Text(t.name).tag(i)
                         }
                     }
-                    .frame(maxWidth: 260)
+                    .font(.caption)
                 }
-                ToolpathPreviewView(segments: model.parsed?.segments ?? [],
-                                    limits: model.limits)
-                    .frame(height: 300)
-                    .background(Color.black.opacity(0.85))
-                    .cornerRadius(6)
-            }
-            .padding(4)
-        }
-    }
 
-    private var streamPanel: some View {
-        GroupBox("Stream") {
-            HStack {
-                Button("Run") { model.startStream() }
-                    .disabled(!model.motionAllowed || model.streaming || model.parsed == nil)
-                    .buttonStyle(.borderedProminent)
-                Button("Pause (feedhold !)") { model.pauseStream() }
-                    .disabled(!model.streaming)
-                Button("Resume (~)") { model.resumeStream() }
-                    .disabled(!model.streaming)
-                Spacer()
-                if model.streaming { ProgressView().controlSize(.small) }
-                Text(model.parsed.map { "\($0.streamableLines.count) lines queued via line-mode flow control" } ?? "")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(4)
-        }
-    }
-
-    // MARK: Log
-
-    private var logPanel: some View {
-        GroupBox {
-            VStack(spacing: 4) {
-                HStack {
-                    TextField("filter", text: $logFilter).textFieldStyle(.roundedBorder)
-                    Text("« received   » sent").font(.caption2).foregroundStyle(.secondary)
-                }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 1) {
-                            ForEach(filteredLog) { line in
-                                Text(line.text)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(line.received ? .green : .primary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(line.id)
-                            }
+                if let laminates = model.library?.laminates {
+                    Picker("Material", selection: $model.selectedLaminateIndex) {
+                        ForEach(Array(laminates.enumerated()), id: \.offset) { i, l in
+                            Text(l.name).tag(i)
                         }
-                        .padding(4)
                     }
-                    .onChange(of: model.logLines.count) { _ in
-                        if let last = model.logLines.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    .font(.caption)
+                }
+
+                if model.streaming && model.streamProgress.total > 0 {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: Double(model.streamProgress.sent), total: Double(model.streamProgress.total))
+                        Text("Streaming line \(model.streamProgress.sent) of \(model.streamProgress.total)")
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                } else if model.parsing {
+                    HStack { ProgressView().controlSize(.small); Text("Parsing…").font(.caption) }
+                }
+
+                HStack(spacing: 8) {
+                    Button(action: model.startStream) {
+                        Label("Start Cut", systemImage: "play.fill").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.motionAllowed || model.streaming || model.parsed == nil)
+
+                    Button(action: model.pauseStream) {
+                        Label("Pause", systemImage: "pause.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.streaming)
+
+                    Button(action: model.resumeStream) {
+                        Label("Resume", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.streaming)
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: Tab 3: Serial Console
+
+    private var consoleTab: some View {
+        VStack(spacing: 8) {
+            HStack {
+                TextField("Filter serial output…", text: $logFilter)
+                    .textFieldStyle(.roundedBorder)
+                Button("Clear", action: model.clearLog)
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredLog) { line in
+                            Text(line.text)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(line.isError ? .red : (line.received ? .green : .primary))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(line.id)
+                        }
+                    }
+                    .padding(8)
+                }
+                .onChange(of: model.logLines.count) { _ in
+                    if let last = model.logLines.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
-                .frame(height: 160)
-                .background(Color.black.opacity(0.85))
-                .cornerRadius(6)
             }
+            .background(Color(nsColor: .textBackgroundColor))
+            .cornerRadius(8)
+            .padding([.horizontal, .bottom], 12)
         }
     }
 
     private var filteredLog: [AppModel.LogLine] {
         logFilter.isEmpty ? model.logLines : model.logLines.filter { $0.text.localizedCaseInsensitiveContains(logFilter) }
     }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            guard let data = item as? Data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil),
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+            Task { @MainActor in
+                model.loadGCode(text: text, name: url.lastPathComponent)
+            }
+        }
+        return true
+    }
 }
 
-// MARK: G-code open sheet
+// MARK: - Momentary Press-and-Hold Jog Button
+
+struct MomentaryJogButton: View {
+    let label: String
+    let icon: String
+    let continuous: Bool
+    let enabled: Bool
+    let onPress: () -> Void
+    let onRelease: () -> Void
+
+    @State private var isPressing = false
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Image(systemName: icon).font(.system(size: 13, weight: .bold))
+            Text(label).font(.system(size: 10, weight: .medium))
+        }
+        .frame(width: 48, height: 48)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isPressing ? Color.accentColor.opacity(0.3) : Color(nsColor: .controlColor))
+        )
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.15), lineWidth: 1))
+        .opacity(enabled ? 1.0 : 0.45)
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard enabled, !isPressing else { return }
+                    isPressing = true
+                    onPress()
+                }
+                .onEnded { _ in
+                    guard isPressing else { return }
+                    isPressing = false
+                    if continuous { onRelease() }
+                }
+        )
+    }
+}
+
+// MARK: - G-code open sheet
 
 struct GCodeOpenView: View {
     @ObservedObject var model: AppModel

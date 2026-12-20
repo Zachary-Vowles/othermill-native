@@ -6,6 +6,7 @@ public enum CoreError: Error, CustomStringConvertible {
     case notFound
     case interlockOpen
     case estopActive
+    case safetyStop
     case notHomed
     case unsupported(String)
     case serial(String)
@@ -17,6 +18,7 @@ public enum CoreError: Error, CustomStringConvertible {
         case .notFound: return "no machine found"
         case .interlockOpen: return "interlock circuit broken (cover open)"
         case .estopActive: return "e-stop active"
+        case .safetyStop: return "safety stop (cover open or e-stop)"
         case .notHomed: return "machine not homed"
         case .unsupported(let s): return "unsupported: \(s)"
         case .serial(let s): return "serial error: \(s)"

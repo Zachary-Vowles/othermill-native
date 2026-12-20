@@ -1,0 +1,4283 @@
+Directory structure:
+└── othermill-native/
+    ├── README.md
+    ├── LICENSE
+    ├── make-app.sh
+    ├── NOTICE.md
+    ├── Package.swift
+    ├── docs/
+    │   └── othermill-protocol.md
+    ├── Sources/
+    │   ├── othermill-cli/
+    │   │   └── main.swift
+    │   ├── OthermillApp/
+    │   │   ├── AppModel.swift
+    │   │   ├── ContentView.swift
+    │   │   ├── OthermillApp.swift
+    │   │   ├── PCBPanel.swift
+    │   │   └── ToolpathPreviewView.swift
+    │   └── OthermillCore/
+    │       ├── Discovery/
+    │       │   └── MachineDiscovery.swift
+    │       ├── GCode/
+    │       │   └── GCodeParser.swift
+    │       ├── Protocol/
+    │       │   ├── FlowController.swift
+    │       │   ├── MachineController.swift
+    │       │   ├── MachineState.swift
+    │       │   ├── Mustache.swift
+    │       │   └── NCTemplates.swift
+    │       ├── Resources/
+    │       │   ├── ToolLibrary.swift
+    │       │   ├── NC/
+    │       │   │   ├── Jog.nc
+    │       │   │   ├── MachineInit.nc
+    │       │   │   ├── PostCancel.nc
+    │       │   │   ├── ProbeCycleFinish.nc
+    │       │   │   ├── ProbeCycleStart.nc
+    │       │   │   ├── RefreshStatus.nc
+    │       │   │   ├── RequestCoordinates.nc
+    │       │   │   ├── RequestSettings.nc
+    │       │   │   ├── SetCachedBracket.nc
+    │       │   │   ├── SetCachedTool.nc
+    │       │   │   ├── SetCachedToolOffset.nc
+    │       │   │   └── SetWorkOrigin.nc
+    │       │   └── Settings/
+    │       │       ├── default-laminates.json
+    │       │       └── default-tools.json
+    │       └── Serial/
+    │           └── PosixSerialPort.swift
+    └── Tests/
+        └── OthermillCoreTests/
+            └── main.swift
+
+================================================
+FILE: README.md
+================================================
+# othermill-native
+
+Clean-room native macOS (arm64) controller for the **Bantam Tools / Othermill Pro**
+desktop CNC mill — Swift + SwiftUI + SceneKit. Independent implementation of the
+machine's JSON-lines serial protocol; not affiliated with Bantam Tools / OMC2 LLC
+(see [NOTICE.md](NOTICE.md)).
+
+**Firmware flashing is intentionally not implemented** (hardware safety) — use the
+vendor application for firmware updates.
+
+This was a quick rewrite, as the current latest version of Bantam Tools for Apple Silicon does not work with my old mill. When I emailed, I was advised to use the legacy software which only works via Rosetta 2 (for which support will be ended after Golden Gate 27.0.1).
+
+## Download
+
+Grab a prebuilt binary from
+[Releases](../../releases): `Othermill-<ver>-arm64-macos.zip`
+(contains `Othermill.app` + `othermill-cli`).
+
+Unsigned/ad-hoc build — on first launch, right-click → **Open**, or allow it in
+*System Settings → Privacy & Security*.
+
+## Build from source
+
+Requirements: macOS 13+, Xcode Command Line Tools (Swift 5.9+).
+
+```bash
+git clone https://github.com/Zachary-Vowles/othermill-native.git
+cd othermill-native
+swift build                     # library + CLI + app
+swift run OthermillCoreTests    # 48-check protocol test suite (no hardware needed)
+./make-app.sh release           # → Othermill.app
+open Othermill.app
+```
+
+Targets:
+
+| Target | What |
+|---|---|
+| `OthermillCore` | protocol library: IOKit USB discovery, serial, mustache command templates, flow control, safety state machine |
+| `othermill-cli` | hardware smoke-test CLI |
+| `OthermillApp`  | SwiftUI + SceneKit GUI |
+| `OthermillCoreTests` | standalone protocol test runner |
+
+## Hardware verification
+
+```bash
+swift run othermill-cli list                 # discover (VID 1D50:606D / 0403:+FT230X / 03EB:6124)
+swift run othermill-cli status --wait 15     # connect + MachineInit + live sr + interlock state
+swift run othermill-cli jog --axis z --delta 1   # single-step jog (homed + cover closed only)
+swift run othermill-cli probe                # guided G38.2 Z probe
+swift run othermill-cli spindle 8000         # M3 S8000 → M5
+```
+
+Protocol details (discovery, handshake, `sr` fields, flow control, e-stop/interlock
+semantics) are documented in [`docs/othermill-protocol.md`](docs/othermill-protocol.md)
+and summarized in [NOTICE.md](NOTICE.md).
+
+## Safety model
+
+- Motion admitted only when: connected · homed · idle · interlock closed ·
+  no e-stop · ESC nominal.
+- ARM machines: line-mode streaming (pending-bytes window, 28 planner credits,
+  `f:[1,status,len+1]` footer accounting). AVR (original Othermill): 255-byte
+  character-counting window with 52-char reserve.
+- Cancel = queue flush + `M5` + `G53 G0 Z0` (`PostCancel.nc`); cover-open aborts
+  the stream and requires re-init.
+- An `OWakeLock`-style keep-awake prevents sleep during jobs.
+
+## Layout
+
+```
+Sources/OthermillCore/        protocol library
+  Discovery/MachineDiscovery.swift
+  Serial/PosixSerialPort.swift
+  Protocol/{Mustache,NCTemplates,FlowController,MachineController,MachineState}.swift
+  GCode/GCodeParser.swift
+  Resources/NC/*.nc           command templates (see NOTICE.md)
+  Resources/Settings/*.json   default tools & laminates (see NOTICE.md)
+Sources/othermill-cli/        CLI
+Sources/OthermillApp/         SwiftUI app + SceneKit toolpath preview + pcb2gcode panel
+Tests/OthermillCoreTests/     48-check test runner
+make-app.sh                   app bundle builder (Info.plist + ad-hoc codesign)
+```
+
+Optional: the PCB tab drives a local `pcb2gcode` install (`brew install pcb2gcode`)
+to turn Gerber/Excellon files into isolation-routed G-code.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Extracted vendor data files are covered by the
+interoperability notice in [NOTICE.md](NOTICE.md).
+
+
+
+================================================
+FILE: LICENSE
+================================================
+MIT License
+
+Copyright (c) 2026 othermill-native contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+
+================================================
+FILE: make-app.sh
+================================================
+#!/bin/bash
+# Bundles the OthermillApp executable into a proper macOS .app.
+# Usage: ./make-app.sh [release]
+set -euo pipefail
+cd "$(dirname "$0")"
+
+CONFIG=debug
+if [[ "${1:-}" == "release" ]]; then CONFIG=release; fi
+
+swift build -c "$CONFIG" 2>/dev/null || swift build -c "$CONFIG"
+
+BIN=".build/$CONFIG/OthermillApp"
+RESBUNDLE=".build/$CONFIG/OthermillNative_OthermillCore.bundle"
+APP="Othermill.app"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/Othermill"
+[[ -d "$RESBUNDLE" ]] && cp -R "$RESBUNDLE" "$APP/Contents/MacOS/"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Othermill</string>
+    <key>CFBundleIdentifier</key><string>io.othermill.native</string>
+    <key>CFBundleName</key><string>Othermill</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSAppNapIsDisabled</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Clean-room Othermill controller</string>
+</dict>
+</plist>
+PLIST
+
+codesign --force --sign - "$APP" 2>/dev/null || true
+echo "Built $APP (drag to /Applications or run: open $APP)"
+
+
+
+================================================
+FILE: NOTICE.md
+================================================
+# NOTICE
+
+This project is an **independent, clean-room** controller for Bantam Tools
+desktop milling machines (Othermill / Othermill Pro). It is **not** affiliated
+with, endorsed by, or connected to Bantam Tools or OMC2 LLC.
+"Bantam Tools" and "Othermill" are trademarks of OMC2 LLC.
+
+## Protocol derivation
+
+The wire protocol implemented here was derived by:
+
+1. **Functional analysis** of the machine's public serial behavior (JSON-lines
+   TinyG-style protocol, 115200 8N1) and of the open-source firmware forks
+   published by Bantam Tools themselves
+   ([g2_legacy](https://github.com/bantamtools/g2_legacy),
+   [TinyG](https://github.com/bantamtools/TinyG),
+   [qextserialport](https://github.com/bantamtools/qextserialport) — GPL/LGPL
+   sources, used only as *reference documentation* for protocol semantics; no
+   code is copied).
+2. **Documentation** of command templates and USB identifiers observed in a
+   copy of the vendor application the author legally owns. No vendor code is
+   linked, copied, or distributed by this project.
+
+## Extracted resource files
+
+`Sources/OthermillCore/Resources/NC/*.nc` (command templates) and
+`Sources/OthermillCore/Resources/Settings/*.json` (default feeds/speeds and
+laminate data) are small data files extracted from the vendor application and
+included **solely for interoperability** with hardware the user owns.
+
+If you are a copyright holder and object to their inclusion, open an issue and
+they will be removed; the templates are short functional protocol strings and
+can be re-entered by any user from their own installed copy of the vendor
+software.
+
+## Safety
+
+This software controls a machine with moving axes and a spinning cutter.
+You are responsible for its safe operation. Firmware flashing (SAM-BA/ESC) is
+intentionally **not implemented** — use the vendor application to update
+firmware.
+
+
+
+================================================
+FILE: Package.swift
+================================================
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "OthermillNative",
+    platforms: [.macOS(.v13)],
+    targets: [
+        .target(
+            name: "OthermillCore",
+            resources: [
+                .copy("Resources/NC"),
+                .copy("Resources/Settings")
+            ]
+        ),
+        .executableTarget(
+            name: "othermill-cli",
+            dependencies: ["OthermillCore"]
+        ),
+        .executableTarget(
+            name: "OthermillApp",
+            dependencies: ["OthermillCore"]
+        ),
+        .executableTarget(
+            name: "OthermillCoreTests",
+            dependencies: ["OthermillCore"],
+            path: "Tests/OthermillCoreTests"
+        )
+    ]
+)
+
+
+
+================================================
+FILE: docs/othermill-protocol.md
+================================================
+# Othermill Pro — Machine Communication Protocol Specification
+
+**Target:** Clean-room native macOS (arm64) controller for the Bantam Tools / Othermill Pro desktop CNC mill.
+**Derived from:** `BantamTools.app` 1.2.3 (`BantamTools-1.2.3`, x86_64 Mach-O, SHA-256 `b598117cb179f38663dba772dc3f6ddde3d046dd7b79c05043d1b47c76fec11c`), cross-referenced with `g2_legacy` (g2core ARM firmware) and `TinyG` (TinyG classic AVR firmware, Bantam forks) and `qextserialport` (Bantam fork) sources.
+**Extraction artifacts:** `./extracted/` (app bundle), `./extracted-resources/` (embedded Qt resources incl. all protocol templates).
+
+Evidence classes used below:
+- **[BIN]** — observed in the decompiled application binary (Ghidra/REA).
+- **[FW]** — observed in firmware source (`g2_legacy` = g2core/ARM, `TinyG` = TinyG classic/AVR).
+- **[RES]** — observed in embedded app resources (`:/nc/*.nc` mustache templates, QML, settings JSON).
+- **[INFER]** — engineering inference, marked explicitly.
+
+---
+
+## 1. Machine families and firmware types
+
+The app recognizes three machine/firmware combinations (`OMachineInfo::tinyGType`, `___cxx_global_var_init.1` in `OMachineInfo.cpp` [BIN]):
+
+| tinyGType | Machine | MCU / firmware | USB device | Host log label |
+|---|---|---|---|---|
+| 1 | Original Othermill (V1) | AVR, TinyG classic fork (`v2.bin` for AVR [INFER — `:/firmware` images; "AVR" label at connect]) | FTDI FT230X USB-UART | "AVR" |
+| 2 | Othermill / Othermill Pro, g2-based | ARM (ATSAM3X8E), g2core fork (`v2.bin`) | Composite USB CDC, OpenMoko VID | "ARM" |
+| 3 | Othermill Pro (SAM3X native USB) | ARM (ATSAM3X8E), g2core fork (`pro.bin`) | Atmel native USB CDC | "ARM" |
+
+The mustache templates embedded in the app branch on a `g2` boolean that is set to `type == 2` **only** (`OTinyG::machineInit` [BIN]). Type 1 and type 3 take the `{{^g2}}` (TinyG-classic-style) branch.
+
+### 1.1 USB VID/PID match table (exact)
+
+From the static initializer `___cxx_global_var_init.1` [BIN] and `OSupportedMachine::matches` [BIN]:
+
+| # | VID | PID | type | Notes |
+|---|-----|-----|------|-------|
+| 0 | `0x1D50` (OpenMoko, Inc.) | `0x606D` | 2 | "TinyG v2" composite CDC device (control + data interfaces) |
+| 1 | `0x0403` (FTDI) | **any (0 = wildcard)** | 1 | FT230X USB-UART; port must also contain the string `/FT230X` in its IORegistry path |
+| 2 | `0x03EB` (Atmel) | `0x6124` | 3 | Atmel SAM3X native USB CDC ("Arduino Due"-class) |
+
+Matching rule (`OSupportedMachine::matches` [BIN]):
+```
+match = (machine.pid == 0 ? machine.vid == port.vid
+                          : machine.vid == port.vid && machine.pid == port.pid)
+```
+A port that matches no entry is ignored entirely (`tinyGType() == 0`).
+
+### 1.2 Port discovery and naming (macOS)
+
+Enumeration is performed by a statically linked **qextserialport** fork (`QextSerialEnumerator`, `QextSerialEnumeratorPrivate::onDeviceDiscoveredOSX` [BIN]; source in `reference-repos/qextserialport`) [FW]:
+
+- Matching dictionary: `IOServiceMatching(kIOSerialBSDServiceValue)` with `kIOSerialBSDTypeKey = kIOSerialBSDAllTypes` (all `IOSerialBSDClient`s), **plus** a second pass for `IOServiceNameMatching("AppleUSBCDC")`.
+- Per port:
+  - `portName` ← **`kIOCalloutDeviceKey`** → always the **`/dev/cu.*`** device (`/dev/cu.usbmodemXXXX` for CDC, `/dev/cu.usbserial-XXXXXXXX` for FT230X). The `tty.*` device is never used.
+  - `physName` ← full IORegistry path (e.g. `IOService:/.../TinyG v2@14100000/IOUSBHostInterface@0/IOSerialBSDClient`).
+  - `friendName` ← USB Product Name (e.g. `TinyG v2`).
+  - `serialNumber` ← `kUSBSerialNumberString` of the ancestor USB device.
+  - `vendorID`/`productID` ← `idVendor`/`idProduct` (`kUSBVendorID`/`kUSBProductID`) walked up the registry.
+- Hot-plug: IOKit termination/arm notifications; app-side `OMachineWatcher::onDeviceDiscovered/onDeviceRemoved` [BIN].
+
+**Grouping into machines** (`OMachineInfo::deviceKey/addPort/isComplete` [BIN]):
+
+| type | deviceKey | ports collected | complete when |
+|---|---|---|---|
+| 1 (FTDI) | text after `/FT230X/` in the IORegistry path | single port → `controlPort` | `controlPort != ""` |
+| 2 (OpenMoko composite) | section 0 of `/TinyG v2@…/`-style interface path (the USB device node, e.g. `TinyG v2@14100000`) | **interface 0 → controlPort, interface 1 → dataPort**, `serialNumber` from the port | both `controlPort != ""` **and** `dataPort != ""` |
+| 3 (Atmel CDC) | section 0 of `interfaceKey` (`/IOUSBHostDevice@…` form) | single port → `controlPort`; `dataPort` unused | `controlPort != ""` |
+
+`machineDiscovered` is emitted only when `isComplete()`; the control port drives the machine, the data port is reserved for secondary traffic (ESC/firmware operations) [INFER — see §7.4].
+
+---
+
+## 2. Serial connection parameters
+
+From `QSerialChannel::QSerialChannel(QString, QString, QObject*)` and `QSerialChannel::open` [BIN]:
+
+| Parameter | Value |
+|---|---|
+| Baud rate | **115200** (`setBaudRate(0x1C200)`) |
+| Data bits | 8 |
+| Parity | None |
+| Stop bits | 1 |
+| Flow control | **none** (no `setFlowControl` call — Qt default `NoFlowControl`; the control lines are managed manually) |
+| Open mode | ReadWrite (`QIODevice::ReadWrite = 3`) |
+| DTR/RTS | Both **asserted** after successful open (`setDataTerminalReady`, `setRequestToSend`) |
+| Open retries | up to 3 attempts, 50 ms (`msleep(0x32)`) sleep between attempts |
+| Line handling | `QSerialPort::readyRead` → app-side buffering; both sides treat lines as `\n` (or `\r` for init requests, see §4.2) terminated ASCII |
+
+Bootloader kick (`QSerialChannel::rebootToBootloader` [BIN]):
+```
+setBaudRate(1200); close(fd);       // "1200 baud touch" — SAM-BA reboot of the SAM3X
+QTimer::singleShot(1000, ...)       // reopen/flash begins ~1 s later
+```
+`drain()` = `QSerialPort::flush()` + `tcdrain(fd)` (the latter only on macOS ≥ 10.12).
+
+---
+
+## 3. Wire protocol overview
+
+The machines speak **JSON-lines** over the serial stream (TinyG2/g2core JSON mode; the Bantam TinyG-classic fork also runs JSON):
+
+- Every app-originated line is one JSON object followed by `\n` (templates) or `\r` (writer init requests, §4.2).
+- Every machine response to a command line is a response object `{"r":{...},"f":[...]}`; status reports are `{"sr":{...}}` objects.
+- The firmware RX line buffer is **255 bytes** (`USB_LINE_BUFFER_SIZE 255` [FW `g2_legacy/TinyG2/xio.h`]) — this drives the character-counting flow window in §5.3.
+
+### 3.1 Machine-side states (sr `stat` field)
+
+`stat` is the **combined state** (`cm_get_combined_state`); the firmware's text table [FW `canonical_machine.cpp msg_stat[]`] defines the observed values:
+
+| value | state | notes |
+|---|---|---|
+| 0 | Initializing | |
+| 1 | Ready | |
+| 2 | Alarm | soft alarm |
+| 3 | Stop | program stop |
+| 4 | End | program end |
+| 5 | Run | cycle running |
+| 6 | Hold | feedhold |
+| 7 | Probe | probing cycle |
+| 8 | Cycle | generic cycle |
+| 9 | Homing | homing cycle |
+| 10 | Jog | jogging cycle |
+| 11 | Shutdown | hard alarm |
+
+(Underlying `macs` values: 0=INITIALIZING, 1=READY, 2=ALARM, 3=PROGRAM_STOP, 4=PROGRAM_END, 5=CYCLE, 6=SHUTDOWN [FW `canonical_machine.h`], qualified by `cycs`+`mots`.)
+
+### 3.2 Error / exception reporting
+
+- Response footer: `"f":[protocol, status, linelen]` [FW `g2_legacy/TinyG2/json_parser.cpp`]:
+  - `f[0]` = `1` (streaming/line-mode protocol revision; a `2` would denote windowing mode — the app **warns "mismatched protocol version error"** if `f[0] != 1` [BIN `OTinyGWriter::processResponseFlags`]).
+  - `f[1]` = status code (`STAT_*` table below).
+  - `f[2]` = `cs.linelen` = length of the line just processed **+ 1** [FW `controller.c`: `cs.linelen = strlen(cs.in_buf)+1`]. The TinyG-classic fork emits a 4th field `0` [FW `TinyG/firmware/tinyg/json_parser.c`].
+- Error object form (from embedded firmware help strings and `json_parser.cpp` [FW]):
+  ```
+  {"er":{"fb":<build>,"st":<code>,"msg":"<text>"}}
+  {"er":{"fb":<build>,"st":<code>,"msg":"<text>","<cmd>":...}}
+  ```
+- App handling [BIN `OTinyG::handleReceivedJson/processResponse`]: non-zero status → logged to the command log as `<TinyG error code: N>`. **Exception:** if the response contains a `msg` field **and** status == 3 (`STAT_NOOP`), it is treated as success (suppressed).
+- `STAT_*` codes (subset most relevant to a controller) [FW `tinyg2.h`]:
+  - 0 OK, 1 generic error (EPERM), 2 EAGAIN (would block), 3 NOOP, 4 COMPLETE, 5 TERMINATE, 6 RESET, 9 FILE_NOT_OPEN, 12 BUFFER_EMPTY, 13 BUFFER_FULL, 14 BUFFER_FULL_FATAL, 15 INITIALIZING, 16 ENTERING_BOOT_LOADER, 20 INTERNAL_ERROR, 24 INVALID_ADDRESS, 25 READ_ONLY_ADDRESS, 27 ALARMED, 28 FAILED_TO_GET_PLANNER_BUFFER, then G-code specific codes 30+ (e.g. 146 REQUESTED_VELOCITY_EXCEEDS_LIMITS), 160–164 P-word errors, etc. Full table: `TinyG2/tinyg2.h`.
+- Soft-alarm clearing: `{"clear":null}` / `cm_clear` — TinyG-classic exposes `{"clear":""}` ("GET a clear to clear soft alarm") [FW `TinyG/firmware/tinyg/config_app.c`].
+
+---
+
+## 4. Startup handshake and machine configuration
+
+### 4.1 Connection lifecycle (`OTinyG::connectionOpened` [BIN])
+
+1. `OMachineState::reset()` + `OTinyGState::reset()`; `tinygState.state = 0`.
+2. Command log entries; label `Opening connection to %1 device` with `AVR` (type 1) or `ARM` (types 2/3).
+3. `flushJobQueue()`, `OTinyGWriter::start()`, `setConnected(true)`.
+4. If a "restore defaults" flag is set: `restoreDefaultSettings()` (queues `{"defa":null}`-style setup [INFER]).
+5. `machineInit()` (§4.3).
+
+### 4.2 Writer startup (`OTinyGWriter::start` [BIN])
+
+- `lineCredits (this+0x38) = 28`
+- **type 1 (AVR):** `charWindow (this+0x30) = 0`, then `sendInit("rx")` → transmits `{"rx":""}\r`
+- **type 2/3 (ARM):** `charWindow (this+0x30) = 255`
+- start the pump timer, `cancelMotion(false)`, `readyWrite()`.
+
+`sendInit(name)` [BIN] transmits `{"<name>":""}\r` as a raw init command (line type 4, no `\n`):
+
+| type | init line | meaning |
+|---|---|---|
+| 1 (AVR) | `{"rx":""}\r` | "space in RX buffer" — Bantam TinyG fork: response reports free RX bytes for the character-counting window [FW `TinyG/firmware/tinyg/config_app.c`: `{ "", "rx", …, get_rx, …} // space in RX buffer`] |
+| 2/3 | (none at start) | char window preset to 255 (matches `USB_LINE_BUFFER_SIZE 255`) |
+
+The background status-refresh macro (`RefreshStatus.nc` [RES]) sends, in order:
+```json
+{"rx":""}
+{"sr":""}
+{"qr":""}
+{"hom":""}
+```
+- `{"sr":""}` — one-shot status report using the currently configured `sr` profile.
+- `{"qr":""}` — queue report. Response `{"qr":<planner-buffers-available>}` (or `{"qr":n,"qi":i,"qo":o}` in triple mode) [FW `report.cpp`].
+- `{"hom":""}` — homing-flag readout.
+
+### 4.3 `machineInit()` — the initialization job [BIN + RES]
+
+1. Build mustache vars: `{"g2": (type == 2)}`.
+2. `setInitializing(true)`.
+3. Queue `OTemplatedRunnable::fromResource("MachineInit", vars)` — renders **`:/nc/MachineInit.nc`** (extracted to `extracted-resources/embedded/nc/MachineInit.nc`) with queue priority 0x17 (23).
+4. **El Capitan (10.11) workaround** [BIN]: if `isElCapitan()`, additionally queue a raw line `"M30\n"` (first write on El Capitan's USB-serial stack is swallowed; M30 is harmless on a just-reset machine).
+
+The rendered `MachineInit.nc` (verbatim from `:/nc/MachineInit.nc` [RES]):
+
+```
+{{#g2}}
+({"sr":{"mpox":t,"mpoy":t,"mpoz":t,"ofsx":t,"ofsy":t,"ofsz":t,"g55x":t,"g55y":t,"g55z":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t,"ilck":t,"estp":t,"spc":t}})
+("mpox","mpoy","mpoz","ofsx","ofsy","ofsz","g55x","g55y","g55z","unit","stat","coor","momo","dist","home","mots","plan","line","path","frmo","prbe","safe","estp","spc","hold","macs","cycs","sps")
+{"sr":{"mpox":t,"mpoy":t,"mpoz":t,"posx":t,"posy":t,"posz":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t,"safe":t,"estp":t,"spc":t,"hold":t,"macs":t,"cycs":t,"sps":t,"feed":t}}
+(junction acceleration can be much higher than default of 100,000)
+{"sys":{"ja":1000000}}
+{"ss":null}
+{{/g2}}
+{{^g2}}
+{"sr":{"mpox":t,"mpoy":t,"mpoz":t,"ofsx":t,"ofsy":t,"ofsz":t,"g55x":t,"g55y":t,"g55z":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"hold":t,"macs":t,"cycs":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t}}
+{{/g2}}
+{"mt":600}
+{"sys":null}
+{"x":null}
+{"y":null}
+{"z":null}
+{"a":null}
+{"4":null}
+{"3":null}
+{"2":null}
+{"1":null}
+{"p1":null}
+{"g55":null}
+{"g56":null}
+{"g57":null}
+{"g58":null}
+{"g59":null}
+{"udd":null}
+{"uda":null}
+{"udb":null}
+{"udc":null}
+{"hom":null}
+{"sr":null}
+{{#g2}}
+{"fxa":null}
+{{/g2}}
+```
+
+Interpretation:
+- The first g2 `(...)` line is a legacy-format status profile request; the `("mpox",…)` tuple is the canonical field ordering; the third line sets the **extended status profile** actually used for periodic reports (fields: `mpox mpoy mpoz posx posy posz unit stat coor momo dist home mots plan line path frmo prbe safe estp spc hold macs cycs sps feed`).
+- `{"sys":{"ja":1000000}}` — junction acceleration raised to 1,000,000 mm/min².
+- `{"ss":null}` — read of the (Bantam-fork) `ss` setting.
+- `{"mt":600}` — motor power timeout... **[INFER]** observed as a write of 600 (see `{"mt":600}` [RES]; on stock g2core `mt` is the motor timeout — here it is set unconditionally).
+- `{"x":null}` … `{"p1":null}` — one full read of per-axis, motor (1–4), PWM (`p1`), coordinate system, user-data (`uda…udd`), homing (`hom`) and status-report configuration objects (each `null` GET returns the full object).
+- `{"sr":null}` — returns the entire current status-report definition.
+- `{"fxa":null}` — Bantam-fork setting read (g2 branch only).
+- Non-g2 machines get the shorter single-line `sr` profile (no `safe/estp/spc/hold/macs/cycs/sps/feed` fields).
+
+### 4.4 Settings / identity readout (`RequestSettings.nc`, `RequestCoordinates.nc` [RES])
+
+```json
+{"x":null} {"y":null} {"z":null} {"a":null} {"b":null} {"c":null}
+{"1":null} {"2":null} {"3":null} {"4":null}
+{"sys":null}
+{"g54":null} {"g55":null} {"g56":null} {"g57":null} {"g58":null} {"g59":null}
+{"g92":null} {"g28":null} {"g30":null}
+{"uda":null} {"udb":null} {"udc":null} {"udd":null}
+{"jid":null} {"p1":null}
+```
+(`{"jid":null}` — job-ID readback, Bantam fork.)
+
+Firmware version comes from every response footer/body: `{"sys":{"fb":<double>}}` → `firmwareVersion` (e.g. `100.19`) [BIN `OTinyG::processSysResponse`].
+
+### 4.5 Job pipeline (`OTinyG::getNextLine` [BIN])
+
+Per queued runnable (job), before the first line is sent:
+1. If `runnable.toolUuid != machine.cachedToolUuid` → `requestToolChange` → sends `SetCachedTool.nc` (`{"uda":{"0":"0x{{uuid0}}","1":"0x{{uuid1}}","2":"0x{{uuid2}}","3":"0x{{uuid3}}"}}`) followed by the tool-change/probe flow (`OToolChangeStateMachine`; `SetCachedToolOffset.nc` = `{"g55":{"c":{{toolOffset}} }}` writes the tool-length offset into G55-C).
+2. If `runnable.workOrigin != activeCoordSystem origin` → `requestSetWorkOrigin` → `SetWorkOrigin.nc` = `G10 L2 P{{coord}} X{{x}} Y{{y}} Z{{z}}`.
+3. If `runnable.jobUuid` pending → `requestUserVerification` (write/read-back of job UUID via `uda` [INFER]).
+4. `jobStarted` signal; lines are pulled via `runnable.nextLineAndType()` and handed to `OTinyGWriter::setNextLine`.
+5. While a job is queued an `OWakeLock` keeps the Mac awake (App Nap is also disabled via Info.plist `LSAppNapIsDisabled`).
+
+Cancelling (`OTinyG::cancel` → `PostCancel.nc` [RES]) sends:
+```
+M5
+{{#retractZ}}
+G53 G0 Z0
+{{/retractZ}}
+```
+i.e. spindle off, then rapid Z to machine top (config-gated), after flushing the queue and feeding hold.
+
+---
+
+## 5. Status reports and flow control
+
+### 5.1 Periodic status reports
+
+- Periodic `sr` reporting is enabled by `{"sr":null}`-family writes and refreshed via `{"sr":""}` (RefreshStatus.nc). The configured profile is the extended field list from §4.3.
+- Firmware-side defaults (for reference) [FW `settings.h`]: `"line","posx","posy","posz","posa","feed","vel","unit","coor","dist","frmo","momo","stat"`.
+- Status interval: `{"si":<ms>}` (firmware setting; help string `[si] status interval %14.0f ms`) [FW].
+
+### 5.2 App-side state mapping (`OTinyG::processStatusResponse` [BIN])
+
+For each `{"sr":{...}}` object:
+1. `OTinyGState::updateFromStatusJSON(obj)` — updates all TinyG modal state (`mpox..mpoz`, `posx..`, `ofsx..`, `g55x..`, `unit`, `stat`, `coor`, `momo`, `dist`, `home`, `mots`, `plan`, `line`, `path`, `frmo`, `prbe`, `hold`, `macs`, `cycs`, `sps`, `feed`).
+2. `ilck` (int) → `OMachineState::setInterlock(ilck != 0)` — cover/interlock circuit closed.
+3. `safe` (int, Bantam-fork field, absent on stock machines): bitmask →
+   - bit 0 (`& 1`) → interlock closed
+   - bit 1 (`& 2`) → **ESC rebooting** (spindle motor controller restarting)
+4. `estp` (int) / `estpc` → `processEstop` (§7).
+5. `{"prb":{...}}` in any line → `OTinyGState::updateFromProbeJSON`: `prb.e != 0` → probing finished (state), `prb.<coords>` merged into `probeCoordinates` (`{"prb":{"e":%i,"c":{...}}}` format from embedded firmware strings).
+
+### 5.3 Buffer flow control (`OTinyGWriter` [BIN])
+
+The writer maintains:
+- `charWindow` (free chars in machine RX buffer; type 1 starts 0, types 2/3 start 255),
+- `lineCredits` (starts 28),
+- `pendingBytes` — bytes of every sent line (all types except feedhold/type-5 and `%` lines) **not yet processed**: `sendLine` adds `line.length()`, each `f[]` footer subtracts `f[2]` (floor 0) [BIN `sendLine`/`processResponseFlags`],
+- `state` (0 idle; set to the sent line's type after each send; 3/4 = waiting for an init response),
+- `motionState` (from `OTinyGState`, 0 = stopped, 2 = feedhold),
+- a kill-flag armed by `%`-containing lines: `sendLine` detects `%` in a line → `flushData()` + `clearFlowControlState()` + flag + `finishFlush()` after 1 s (`%` = program/flush boundary marker).
+
+**Per line-type admission (`canSend(line, type)`)** — line types observed: 1 = gcode/config line, 2 = comment-only line (send immediately, no admission control, `didWriteLine` then drop), 3 = motion line, 4 = init/status request (`{"sr":""}` etc.), 5 = feedhold/resume raw (`!\n`, `~\n` — always admitted):
+
+| condition | result |
+|---|---|
+| empty line | don't send (-5) |
+| type 2 | write immediately, pop (bypasses flow control) |
+| type 3 (motion) and (`motionState != 0` ∨ `pendingBytes > 0` ∨ `lineCredits < 28`) | wait (-7) |
+| type 1 and `lineCredits < 5` | wait (-3) |
+| type 1/2 while `motionState == 2` (feedhold) | wait (-4) |
+| `state ∈ {3,4}` (awaiting init response) and `pendingBytes > 0` | wait (-1) |
+| type 1 (AVR) **and** `charWindow < 255` **and** `charWindow − len(line) < 52` | wait (-2) — keep ≥52 chars of the 255-char RX buffer free |
+| (AVR ∨ `pendingBytes < 1001`) ∧ kill-flag clear | **send** |
+| otherwise | wait (-1) |
+
+**Response accounting (`processResponseFlags(f[])`)**:
+- `f[0] != 1` → warning (protocol mismatch).
+- `f[1]` → returned status (propagated as the response's error code).
+- `f[2]` = processed line length+1:
+  - AVR (`type == 1`): `charWindow = min(255, charWindow + f[2])` — the 255-byte `USB_LINE_BUFFER_SIZE` window refills.
+  - all types: `pendingBytes = max(0, pendingBytes − f[2])`.
+- `state` → returned `f[1]` value; `clearFlowControlState()` resets `lineCredits = 28`, `pendingBytes = 0`, `state = 0`.
+
+**Practical controller rule (clean-room)** [INFER distilled from BIN+FW]:
+- G-code lines: stream while the machine has processed previous lines (AVR: keep ≥52 bytes of the 255-byte buffer free, counting each processed line as `len+1` freed; ARM: ≤1001 lines outstanding, ≤28-motion-line look-ahead credit, ≥5 credit minimum).
+- Requests (`{"sr":""}`, `{"qr":""}`, …) and motion lines wait for `qr`/footer completion of prior init traffic.
+- Never send motion while a feedhold is active; `!\n` enters hold, `~\n` resumes, and motion-state (`mots`) gates admission.
+
+### 5.4 Queue reports (`qr`/`qi`/`qo`) [FW]
+
+`{"qr":""}` → `{"qr":<buffers available>}` (single) or `{"qr":n,"qi":i,"qo":o}` (triple, `{"qr":%d}`/`{"qr":%d,"qi":%d,"qo":%d}` formats exist in firmware). Verbosity is the `qv` setting (`[0=off,1=single,2=triple]`). The app requests `{"qr":""}` on demand; the writer's lambda additionally sends `{"qr":""}` when `motionState` transitions to 0 (machine stopped) [BIN `OTinyGWriter` ctor lambda].
+
+### 5.5 Queue flush
+
+`{"qf":""}` — "queue flush" (`cm_run_qf`) [FW `TinyG/firmware/tinyg/config_app.c`]. The app flushes via `flushJobQueue()` (host-side) plus `OUSBConnection::flushData()` (serial RX/TX drain) on estop.
+
+---
+
+## 6. Motion, spindle, homing, offsets, probing
+
+### 6.1 Spindle control
+
+- Job G-code: `M3 S<rpm>` generated by the geometry layer — exact format `M3 S%.0f\n` (`omc::GCodeFormatter::m3` [BIN]).
+- Spindle stop / cancel: `M5` (PostCancel.nc) and job endings; homing leaves the spindle at `S1200` (safety speed, see §6.2).
+- No continuous spindle-speed override command was observed; speed changes are emitted as new `S` words on `M3` lines. `spc` in the extended `sr` profile reports spindle state/speed (Bantam fork) [INFER — field present in the sr profile; exact firmware semantics are fork-private].
+- RPM limits per machine generation are in the embedded tool/material libraries (`millVersion`: V1 → `spindle_speed` ≤ 12000; V2/Pro → ≤ 16500) — see `extracted-resources/embedded/settings/default-tools.json`.
+
+### 6.2 Homing (`ORapidStateMachine` [RES])
+
+Sent as a G-code program (mustache-rendered):
+```
+(homing)
+M30
+G28.3 X{{xmax}} Y{{ymax}} Z{{zmin}}
+G28.2 Z0X0Y0
+S1200
+M00
+```
+with `xmax = posLimits.max.x + 1`, `ymax = posLimits.max.y + 1`, `zmin = posLimits.min.z − 1`.
+
+- `M30` — program end/reset of modal state.
+- `G28.3 X… Y… Z…` — "set absolute origin": forces the current position to the given (out-of-range) coordinates so the subsequent switch-seek runs from beyond the soft limits [FW: `cm_set_absolute_origin`].
+- `G28.2 Z0 X0 Y0` — homing/switch-seek cycle for Z, X, then Y [FW: `cm_homing_cycle_start`; switches configured as `st` 0=NO/1=NC, homing mode `hm`].
+- `S1200` — spindle to 1200 rpm during homing.
+- `M00` — program stop (pause; app waits for homing flags via `{"hom":""}` and `sr.home`).
+- After completion: `Mill.syncHome()` → `OMachineState::setHomed(true)`; homing progress read from `sr.home` bits and `hom` object.
+
+### 6.3 Work-origin / coordinate offsets (`SetWorkOrigin.nc` [RES])
+
+```
+G10 L2 P{{coord}} X{{x}} Y{{y}} Z{{z}}
+```
+- `P1..P6` → G54..G59 [FW: `cm_set_coord_offsets`]. The app tracks cached origins per coordinate system and re-sends `G10 L2` when a job's origin differs from the machine's (`getNextLine` step 2).
+- PCB bracket geometry is cached in **G57/G58** (`SetCachedBracket.nc` [RES]):
+  ```
+  {"g57": {"x": {{bottomLeftX}}, "y": {{bottomLeftY}}, "z": {{topLeftX}}, "a": {{topLeftY}}}}
+  {"g58": {"x": {{bottomRightX}}, "y": {{bottomRightY}}, "z": {{topRightX}}, "a": {{topRightY}}}}
+  ```
+  (note the axis-punning: G57.z/G57.a carry the *top-left* X/Y — an app convention).
+- Tool-length offset lives in **G55 C** (`SetCachedToolOffset.nc`): `{"g55":{"c":{{toolOffset}} }}`.
+
+### 6.4 Probing / tool-length measurement
+
+- **Material/bed probe** (`ProbeCycleStart.nc` [RES]):
+  ```
+  G91
+  G38.2 {{axis}}{{pos}} F{{speed}}
+  ```
+  relative-distance straight probe; typical parameters from QML: `probeSpeed = 100` (mm/min), `probeDistance = -100` or `-moveClearance` [RES QML]; preceded by setup G-code like `G53 G0 Z{{probeHeight}}` [RES].
+- **V1 re-probe** (`ProbeCycleFinish.nc` [RES]):
+  ```
+  {{#v1ReprobeRetract}}
+  G91 G0 {{axis}}{{v1ReprobeRetract}}
+  G38.2 {{axis}}{{pos}} F20
+  {{/v1ReprobeRetract}}
+  {{#retract}}
+  G91 G0 {{axis}}{{retract}}
+  {{/retract}}
+  ```
+  i.e. for V1 machines: retract, then re-probe slowly at F20; finally retract. The probe result is read from `{"prb":{"e":<err>,"c":{...coordinates...}}}` and `sr.prbe` (probe error state).
+- **Tool-settling probe** (Z-axis tool height, `OToolChangeStateMachine` [RES/QML]) uses the same `G38.2` template path (`Mill.setTool(_newTool, probeCycle.coordinates.z)` — the probed Z becomes the tool offset written to G55-C).
+- Firmware probe semantics [FW]: `G38.2` → `cm_straight_probe`; probing state in `sr` via `prbe`; error 141-class restrictions (no inverse-time mode, no rotary axes).
+
+### 6.5 Jogging — RESOLVED (was §10.5)
+
+`Jog.nc` = `{"jog{{axis}}":{{pos}}}` — e.g. `{"jogx":12.5}`. Semantics now fully resolved from the fork firmware [FW `cycle_jogging.cpp` / `canonical_machine.cpp`] and app [BIN `OOthermill::startJog` / `startJogIncremental`]:
+
+- `{"jogx":<dest>}` **sets `cm.jogging_dest` and starts the jogging cycle for axis X** (`cm_run_jogx` = `set_flt` + `cm_jogging_cycle_start`). The `stat` combined state goes to **10 (Jog)**.
+- The jog runs in **machine coordinates** (`cm_set_coord_system(ABSOLUTE_COORDS)`, absolute distance mode, millimetres), moving from the current position **toward `dest`** with a velocity ramp: starts at `JOGGING_START_VELOCITY` (10 mm/min), ramps toward `cm.a[axis].velocity_max`. The firmware self-limits queue flooding (`mp_get_planner_buffers_available() < PLANNER_BUFFER_HEADROOM` → wait).
+- **Step jog** (`startJogIncremental(axis, delta)` [BIN]): `dest = clamp(mpos[axis] + delta, posLimits.min[axis], posLimits.max[axis])`.
+- **Continuous jog** (`startJog(axis, direction)` [BIN]): `dest = posLimits.max[axis]` for `direction > 0`, `posLimits.min[axis]` for `direction < 0` — the axis jogs toward the soft limit; stop early with feedhold (`!`) which ends the jog cycle.
+- `sr.stat == 10` + `momo`/`cycs` indicate the jog cycle; completion is observed via `sr` position reaching `dest`.
+
+### 6.6 Fork-specific configuration keys — RESOLVED (was §10.1)
+
+All from the Bantam `g2_legacy` fork config table [FW `config_app.cpp`]:
+
+| Key | Meaning |
+|---|---|
+| `{"ss":null}` → `{"ss0":b,"ss1":b,"ss2":b,"ss3":b}` | **raw switch states** for switch pairs 0–3 (`read_switch(pair, position)`, 0/1); `ss<n>` = pair n min/max |
+| `{"fxa":null}` → `{"fxast":…,"fxa1x":…,"fxa1y":…,"fxa2x":…,…}` | **fixture A cache**: `fxast` = fixture state (u8), `fxa1..4 x/y` = four fixture corner coordinates (the PCB bracket corners) |
+| `{"estp":<int>}` (SET) / `{"estpc":""}` (GET) | both invoke `cm_ack_estop` (clears `ESTOP_UNACKED`) |
+| `{"safe":…}` | 2-bit interlock/ESC summary (§7.3) |
+| `{"jida":…,"jidb":…,"jidc":…,"jidd":…}` / `{"jid":null}` | 128-bit job UUID (4 words) committed with job state |
+| `{"estp":…}` | e-stop state, `estop_state & 0x3` |
+
+---
+
+## 7. Safety interlock / cover-open / e-stop behavior
+
+### 7.1 State model (`OMachineState` [BIN])
+
+Flags: `connected`, `initializing`, `homed`, `idle`, `interlock`, `estop`, `escRebooting`. UI gating observed in QML [RES]: the machining button is enabled only when `idle && !interlock && …`; the connection overlay covers `disconnected || estop || escRebooting || initializing || stateError`.
+
+### 7.2 `estp` / `estpc` (e-stop circuit) — exact state machine [BIN `OTinyG::processEstop` + FW bits]
+
+Firmware bit definitions [FW `canonical_machine.h`]: `ESTOP_PRESSED = 0x1` (circuit broken/pressed), `ESTOP_UNACKED = 0x2`, `ESTOP_ACTIVE = 0x4`; `sr.estp` reports `estop_state & 0x3` (pressed + unacked). **Acknowledge** = clearing `ESTOP_UNACKED` (`cm_ack_estop`), performed by *either* `{"estpc":""}` (GET) *or* writing `{"estp":...}` (SET — both handlers are `cm_ack_estop` in the config table).
+
+App behavior on `sr.estp` / `{"estpc":…}` [BIN `processEstop`]:
+
+| event | action |
+|---|---|
+| `estp == 0` (released) **and** previously estopped | send raw `M30` (resets the machine's program state) |
+| `estp != 0` (pressed) **and** previously OK | `flushJobQueue()` (host) + `OUSBConnection::flushData()` (dump serial buffers) + clear writer's next line + `clearFlowControlState()`; if this happened during initialization → re-run `machineInit()` |
+| `estp != 0` **and** bit 1 set (`estp & 2` = UNACKED) | send `{"estpc":""}\n` (ack request) then `requestSR()` |
+| always | `setEstop(estp != 0)` |
+
+Firmware side of a trip (`cm_start_estop` [FW]): flush the data device, `mp_flush_planner()`, feedhold off, program-finalize to `MACHINE_PROGRAM_END`, reset switches, re-init planner. Homed flags are cleared.
+
+Reported states (from the embedded Bantam firmware's message strings [FW-embedded in `v2.bin`/`pro.bin` payloads]): "E-Stop Circuit Closed", "E-Stop Circuit Closed but unacked", "E-Stop Circuit Broken and acked", "E-Stop Circuit Broken and unacked".
+
+### 7.3 `ilck` / `safe` (cover interlock + ESC)
+
+Firmware `cm_safety_state` bits [FW `canonical_machine.h cmSafetyState`]:
+`SAFETY_INTERLOCK_OPEN = 0x1`, `SAFETY_ESC_OFFLINE = 0x2`, `SAFETY_ESC_LOCKOUT = 0x4`, `SAFETY_ESC_REBOOTING = 0x8`; masks: interlock `0x1`, ESC `0xE`.
+
+`{"safe":…}` (Bantam fork, `cm_get_safe`) reports a 2-bit summary:
+- **bit 0 (0x1) = interlock OPEN/broken** (not "closed") — the app's `interlock` flag is therefore a *warning* flag (`setInterlock(safe&1 == 1)`), and QML disables machining when it is true.
+- **bit 1 (0x2) = ESC offline** — the app maps this to its `escRebooting` flag (`setEscRebooting((safe&2) == 2)`).
+- (bit 2 = ESC lockout, bit 3 = ESC rebooting — reported by firmware, ignored by the app.)
+
+Legacy `ilck` field: `setInterlock(ilck != 0)` — same *warning* polarity (nonzero = broken).
+
+Firmware-reported combos [FW-embedded strings]: "Interlock Circuit Closed/ESC nominal", "Interlock Circuit Broken/ESC nominal", "Interlock Circuit Closed/ESC rebooting", "Interlock Circuit Broken/ESC rebooting".
+
+Observed behavior [BIN+RES]: opening the cover while cutting breaks the interlock → the machine trips the e-stop path above (job flushed, spindle stopped via the e-stop reset flow); on the Pro, the spindle ESC simultaneously goes offline/reboots (`escRebooting`), and the UI stays in a "rebooting" overlay until `safe` reports nominal again. **A clean-room controller must: stop motion immediately, mark the job aborted (not resumable across an interlock break), and require re-initialization before any further motion.**
+
+### 7.4 Secondary channel / ESC firmware
+
+- Type-2 machines expose a **data port** (USB interface 1) in addition to the control port; `OMachineInfo` tracks both and discovery completes only when both are present [BIN].
+- The app embeds three firmware images: `:/firmware/v2.bin` (ARM g2core, 163,408 B), `:/firmware/pro.bin` (ARM g2core Pro build, 163,408 B), `:/firmware/Bantam_esc.bin` (ESC firmware, 164,788 B) — all ATSAM3X8E ARM images (vector table: initial SP `0x20088000`, reset thumb vectors in flash) [BIN/RES].
+- Flashing (`OFirmwareFlasherEngine::startFlash`) [BIN]: validates `bestVersionGuess()` against `OFirmwareInfo::isSupported`, constructs `OFirmwareFlasher(machineInfo, file)`, page-based flashing with `currentPage/totalPages` progress, `pageWritten/success/failed/finished(result)` signals. Entry: `rebootToBootloader()` = **1200-baud touch** (§2), then SAM-BA monitor exchange (SAM-BA strings "chipId=%#08x", "Connected at 115200 baud", ATSAM3 family names embedded [BIN]). The ESC image is flashed through the machine's data path [INFER — data-port role].
+- Boot-loader status: `STAT_ENTERING_BOOT_LOADER (16)` is emitted by the boot loader itself, not TinyG [FW].
+
+---
+
+## 8. Quick-reference: complete command surface
+
+### 8.1 Host → machine (JSON)
+| Command | Purpose | Source |
+|---|---|---|
+| `{"rx":""}` | free RX-buffer bytes (AVR flow control) | BIN+FW |
+| `{"sr":""}` / `{"sr":{field:t,…}}` / `{"sr":null}` | status report request / profile set / full read | RES |
+| `{"qr":""}` (+ `qi`,`qo`) | planner-queue report | RES+FW |
+| `{"hom":""}` / `{"hom":null}` | homing flags read | RES |
+| `{"sys":null}` / `{"sys":{"ja":1000000}}` | system config read / junction accel | RES |
+| `{"x":null}`…`{"c":null}`, `{"1":null}`…`{"4":null}`, `{"p1":null}` | axis/motor/PWM config read | RES |
+| `{"g54":null}`…`{"g59":null}`, `{"g92":null}`, `{"g28":null}`, `{"g30":null}` | coordinate-system config read | RES |
+| `{"g55":{"c":<offset>}}` | tool-length offset write | RES |
+| `{"g57":{…}}`, `{"g58":{…}}` | bracket geometry cache write | RES |
+| `{"uda":null}`…`{"udd":null}`, `{"uda":{"0":"0x…",…}}` | user-data read / tool-UUID write | RES |
+| `{"jid":null}` | job-id read (fork) | RES |
+| `{"estpc":""}` | e-stop clear (fork) | BIN |
+| `{"ss":null}`, `{"fxa":null}` | fork settings read | RES |
+| `{"mt":600}` | motor timeout write | RES |
+| `{"clear":null}` | soft-alarm clear (classic fork) | FW |
+| `{"qf":""}` | queue flush | FW |
+
+### 8.2 Host → machine (G-code)
+| Command | Purpose |
+|---|---|
+| `M30` | program end/reset (also estop-recovery and El Capitan quirk line) |
+| `M00` | program stop (end of homing) |
+| `M3 S<rpm>` (`M3 S%.0f`) | spindle on at RPM |
+| `M5` | spindle off |
+| `S1200` | safety spindle speed during homing |
+| `G28.3 X.. Y.. Z..` | force current position (pre-homing staging) |
+| `G28.2 Z0 X0 Y0` | homing switch-seek (Z, X, Y) |
+| `G10 L2 P<n> X.. Y.. Z..` | set work origin (G54–G59 via P1–P6) |
+| `G91` + `G38.2 <axis><dist> F<rate>` | relative straight probe (material thickness / tool length) |
+| `G53 G0 Z0` / `G53 G0 …` | machine-coordinate rapids (retracts, park) |
+| `G0/G1/G2/G3 …` | job motion |
+| `!` / `~` | feedhold / cycle resume (raw, type-5 lines) |
+
+### 8.3 Machine → host
+| Object | Meaning |
+|---|---|
+| `{"r":{…},"f":[1,<status>,<linelen>]}` | response + footer (f[2] = processed line length+1) |
+| `{"sr":{…}}` | periodic/on-demand status report (profile §4.3) |
+| `{"qr":n[,"qi":i,"qo":o]}` | queue report |
+| `{"er":{"fb":…,"st":…,"msg":"…"}}` | exception report |
+| `{"prb":{"e":<err>,"c":{…}}}` | probe result (Bantam fork) |
+| `{"hom":{…}}` | homing flags |
+| `{"estp":<int>}`, `{"estpc":…}` | e-stop state (fork) |
+| `{"ilck":<int>}`, `{"safe":<int>}` | interlock / ESC state bits (fork) |
+| `{"sys":{"fb":<ver>}}` | firmware build |
+
+---
+
+## 9. Extracted reference material
+
+All under `./extracted-resources/`:
+- `embedded/nc/*.nc` — the 12 exact command templates (verbatim, mustache).
+- `embedded/settings/default-tools.json` — 12-tool library with per-machine (V1/V2/Pro) feeds & speeds.
+- `embedded/settings/default-laminates.json` — FR-1 PCB laminate stackups (2 entries).
+- `embedded/firmware/{v2,pro,Bantam_esc}.bin` — embedded firmware images.
+- `embedded/qml/*.qml` — UI state machines (homing, probing, tool change, jog, run/cancel flows).
+- `embedded/shaders/*`, `embedded/Materials/*`, `embedded/fonts/*`, `embedded/docs/about.html`.
+- `machine-stl/` — machine model STLs (frame, carriages, spoilboard, e-stop).
+- `embedded-manifest.json` — offset/size/provenance of every embedded payload.
+
+## 10. Known unknowns / follow-ups for the native controller
+
+*(Resolved 2026-12-21 — jog keys, `ss`/`fxa`/`jid`, `estp`/`safe` bits, line endings; see §6.5, §6.6, §7.2, §7.3.)*
+
+1. **Data-port traffic on type-2 machines** — the app collects it and the flasher engine binds to machine info; ESC flashing specifics live in `OFirmwareFlasher` (SAM-BA monitor protocol) and were not fully decompiled. *(Out of scope for v1 — flashing excluded for hardware safety.)*
+2. **`lineCredits` exact restore path** — motion lines require all 28 credits free; footers/`qr` restore them. A conservative clean-room model (consume 1 credit per motion line, restore on processed footer, capped 28) reproduces the observed admission behavior.
+3. **`{"mt":600}`** — written unconditionally at init; on stock g2core `mt` is the motor power timeout (seconds). Value 600 is unusually long; verify against a live machine before relying on it.
+4. **`restoreDefaultSettings()`** — invoked on an explicit "restore defaults" user action only; not needed for v1.
+
+
+
+================================================
+FILE: Sources/othermill-cli/main.swift
+================================================
+import Foundation
+import OthermillCore
+
+let prog = CommandLine.arguments.first ?? "othermill-cli"
+
+func usage() {
+    print("""
+    \(prog) — Othermill Pro serial smoke-test tool (Stage A)
+
+    USAGE:
+      \(prog) list                         Discover connected Othermill machines
+      \(prog) status [--wait <seconds>]    Connect, run MachineInit, print live sr + interlock state
+      \(prog) jog --axis <x|y|z> [--delta <mm>] [--target <mm>]   Single-step jog (safe, gated)
+      \(prog) home                         Run the guided homing program
+      \(prog) probe [--start <mm>] [--dist <mm>] [--speed <mm/min>]  G38.2 Z-probe
+      \(prog) send --line '<json or gcode>'       Raw line (use with care)
+      \(prog) monitor                      Connect and print everything until Ctrl-C
+      \(prog) spindle <rpm|off>            M3 S<rpm> / M5
+
+    Safety: jogs are refused unless homed, idle, interlock closed, no e-stop.
+    """)
+}
+
+func findMachine() throws -> DiscoveredMachine {
+    let machines = MachineDiscovery.machines()
+    guard let m = machines.first else {
+        FileHandle.standardError.write("no Othermill machine found (VID 1D50:606D / 0403:FT230X / 03EB:6124)\n".data(using: .utf8)!)
+        throw CoreError.notFound
+    }
+    for m in machines {
+        let dataPort = m.dataPort ?? "-"
+        print("found: type=\(m.type.rawValue) (\(m.type.label)) control=\(m.controlPort) data=\(dataPort) sn=\(m.serialNumber) name=\(m.productName)")
+    }
+    return machines[0]
+}
+
+func makeController(_ machine: DiscoveredMachine) -> MachineController {
+    let templates = try! NCTemplates()
+    let c = MachineController(machine: machine, templates: templates)
+    c.onLog = { line, received in
+        print(received ? "» \(line)" : "« \(line)")
+    }
+    c.onFlagsChanged = { f in
+        var parts: [String] = []
+        parts.append(f.connected ? "connected" : "disconnected")
+        if f.initializing { parts.append("INITIALIZING") }
+        parts.append(f.homed ? "homed" : "NOT-HOMED")
+        parts.append(f.interlock ? "⚠️  INTERLOCK OPEN (cover)" : "interlock closed")
+        if f.estop { parts.append("🛑 ESTOP") }
+        if f.escRebooting { parts.append("ESC rebooting") }
+        parts.append(f.idle ? "idle" : "moving")
+        print("── " + parts.joined(separator: " │ "))
+    }
+    c.onStatus = { s in
+        print(String(format: "sr: stat=%d mpos=(%.3f, %.3f, %.3f) feed=%.0f spc=%.0f",
+                     s.stat.rawValue, s.mpos.x, s.mpos.y, s.mpos.z, s.feed, s.spindleSpeed))
+    }
+    return c
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let cmd = args.first else { usage(); exit(0) }
+
+func arg(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    return args[i + 1]
+}
+func flag(_ name: String) -> Bool { args.contains(name) }
+
+let semaphore = DispatchSemaphore(value: 0)
+
+switch cmd {
+case "list", "--help", "-h":
+    if cmd == "list" {
+        do { _ = try findMachine(); exit(0) } catch { exit(1) }
+    } else { usage() }
+
+case "status":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    print("connected — running MachineInit…")
+    let wait = Double(arg("--wait") ?? "10") ?? 10
+    DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
+        c.disconnect()
+        semaphore.signal()
+    }
+    semaphore.wait()
+    print("done.")
+
+case "monitor":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    print("monitoring — Ctrl-C to exit")
+    signal(SIGINT) { _ in exit(0) }
+    dispatchMain()
+
+case "jog":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let axis = (arg("--axis") ?? "x").lowercased()
+    guard ["x", "y", "z"].contains(axis) else { print("axis must be x, y or z"); exit(1) }
+    let delta = Double(arg("--delta") ?? "1.0") ?? 1.0
+    let target = arg("--target").flatMap(Double.init)
+    // wait for init + homed, then jog
+    DispatchQueue.global().async {
+        // give init a moment
+        Thread.sleep(forTimeInterval: 3.0)
+        do {
+            if let target {
+                print("jog \(axis) → target \(target)")
+                try c.jog(axis: axis, toTarget: target)
+            } else {
+                print("jog \(axis) by \(delta) mm (single step)")
+                try c.jogIncremental(axis: axis, delta: delta)
+            }
+            Thread.sleep(forTimeInterval: 4.0) // let it move + report
+            c.disconnect()
+        } catch {
+            print("jog refused: \(error)")
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+case "home":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        print("homing…")
+        c.home {
+            print("homing cycle complete (homed flag set)")
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+case "probe":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let start = Double(arg("--start") ?? "-5") ?? -5
+    let dist = Double(arg("--dist") ?? "-100") ?? -100
+    let speed = Double(arg("--speed") ?? "100") ?? 100
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
+        c.probeZ(startZ: start, distance: dist, speed: speed) { result in
+            switch result {
+            case .success(let z): print(String(format: "probe success: Z touch at %.3f (machine coords)", z))
+            case .failure(let e): print("probe failed: \(e)")
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+case "spindle":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let what = args.count > 1 ? args[1] : "off"
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        if let rpm = Int(what) {
+            print("spindle on @ \(rpm) rpm")
+            c.spindleOn(rpm: rpm)
+            Thread.sleep(forTimeInterval: 3.0)
+            print("spindle off")
+            c.spindleOff()
+        } else {
+            c.spindleOff()
+        }
+        Thread.sleep(forTimeInterval: 1.0)
+        c.disconnect()
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+case "send":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    guard let line = arg("--line") else { print("need --line"); exit(1) }
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        c.runProgram([line]) { result in
+            print("send result: \(result)")
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+default:
+    usage()
+    exit(1)
+}
+
+
+
+================================================
+FILE: Sources/OthermillApp/AppModel.swift
+================================================
+import SwiftUI
+import OthermillCore
+
+/// Observable bridge between the UI and OthermillCore.
+@MainActor
+final class AppModel: ObservableObject {
+    // Connection
+    @Published var machines: [DiscoveredMachine] = []
+    @Published var selectedMachine: DiscoveredMachine?
+    @Published var connected = false
+    @Published var flags = MachineFlags()
+    @Published var status = StatusReport()
+    @Published var limits = MachineLimits()
+    @Published var firmwareVersion: Double = 0
+    @Published var logLines: [LogLine] = []
+
+    // Jog / spindle / probe
+    @Published var jogStep: Double = 1.0
+    @Published var spindleRPM: Double = 10000
+    @Published var spindleRunning = false
+    @Published var probeStartZ: Double = -5
+    @Published var probeDistance: Double = -100
+    @Published var probeSpeed: Double = 100
+    @Published var probing = false
+    @Published var lastProbeZ: Double?
+
+    // Program
+    @Published var gcodeText: String = ""
+    @Published var gcodeName: String?
+    @Published var parsed: ParsedProgram?
+    @Published var streaming = false
+    @Published var openGCodePanel = false
+
+    // Library
+    @Published var library: ToolLibrary?
+    @Published var selectedToolIndex = 3
+    @Published var selectedLaminateIndex = 0
+
+    // pcb2gcode
+    @Published var pcb2gcodePath = "/opt/homebrew/bin/pcb2gcode"
+    @Published var pcbMessage: String?
+    @Published var pcbRunning = false
+
+    private var controller: MachineController?
+    private let templates = try! NCTemplates()
+
+    struct LogLine: Identifiable {
+        let id = UUID()
+        let text: String
+        let received: Bool
+    }
+
+    init() {
+        library = try? ToolLibrary()
+        refreshMachines()
+    }
+
+    // MARK: Connection
+
+    func refreshMachines() {
+        machines = MachineDiscovery.machines()
+        if selectedMachine == nil { selectedMachine = machines.first }
+    }
+
+    func connect() {
+        guard let m = selectedMachine else { return }
+        let c = MachineController(machine: m, templates: templates)
+        c.onLog = { [weak self] line, received in
+            Task { @MainActor in
+                self?.appendLog(line, received: received)
+            }
+        }
+        c.onFlagsChanged = { [weak self] f in
+            Task { @MainActor in
+                self?.flags = f
+                self?.connected = f.connected
+            }
+        }
+        c.onStatus = { [weak self] s in
+            Task { @MainActor in
+                self?.status = s
+                if let l = self?.library, self?.limits.min.x == 0 && self?.limits.max.x == 0 {
+                    // limits arrive from config reads; keep defaults otherwise
+                    _ = l
+                }
+            }
+        }
+        controller = c
+        appendLog("-- connecting \(m.controlPort) (type \(m.type.rawValue)/\(m.type.label)) --", received: false)
+        connected = c.connect()
+    }
+
+    func disconnect() {
+        controller?.disconnect()
+        connected = false
+        appendLog("-- disconnected --", received: false)
+    }
+
+    func readMachineSettings() {
+        controller?.readSettings { [weak self] in
+            Task { @MainActor in
+                if let c = self?.controller {
+                    self?.limits = c.limits
+                    self?.firmwareVersion = c.firmwareVersion
+                }
+            }
+        }
+    }
+
+    private func appendLog(_ line: String, received: Bool) {
+        logLines.append(LogLine(text: line, received: received))
+        if logLines.count > 800 { logLines.removeFirst(logLines.count - 800) }
+    }
+
+    // MARK: Safety gates
+
+    var motionAllowed: Bool {
+        connected && flags.homed && !flags.interlock && !flags.estop &&
+        !flags.escRebooting && !flags.initializing && !flags.isMovingFlag
+    }
+
+    // MARK: Jog (§6.5 — absolute machine-coordinate targets)
+
+    func jog(axis: String, direction: Double) {
+        guard motionAllowed, let c = controller else { return }
+        let m = status.mpos
+        let cur: Double
+        switch axis { case "x": cur = m.x; case "y": cur = m.y; default: cur = m.z }
+        let lim = limits
+        let mn: Double; let mx: Double
+        switch axis { case "x": mn = lim.min.x; mx = lim.max.x; case "y": mn = lim.min.y; mx = lim.max.y; default: mn = lim.min.z; mx = lim.max.z }
+        let target = min(max(cur + direction * jogStep, mn), mx)
+        Task.detached { try? await c.jog(axis: axis, toTarget: target) }
+    }
+
+    func jogTowardLimit(axis: String, positive: Bool) {
+        guard motionAllowed, let c = controller else { return }
+        let lim = limits
+        let target: Double
+        switch axis {
+        case "x": target = positive ? lim.max.x : lim.min.x
+        case "y": target = positive ? lim.max.y : lim.min.y
+        default: target = positive ? lim.max.z : lim.min.z
+        }
+        Task.detached { try? await c.jog(axis: axis, toTarget: target) }
+    }
+
+    func stopJog() {
+        controller?.pause()   // feedhold ends a jog cycle (§6.5)
+    }
+
+    // MARK: Spindle (§6.1)
+
+    func spindleToggle() {
+        guard connected, let c = controller else { return }
+        if spindleRunning {
+            c.spindleOff()
+            spindleRunning = false
+        } else {
+            c.spindleOn(rpm: Int(spindleRPM))
+            spindleRunning = true
+        }
+    }
+
+    // MARK: Homing (§6.2)
+
+    func home() {
+        guard connected, !flags.isMovingFlag, let c = controller else { return }
+        c.home()
+    }
+
+    // MARK: Probe (§6.4)
+
+    func probeZ() {
+        guard motionAllowed, let c = controller else { return }
+        probing = true
+        c.probeZ(startZ: probeStartZ, distance: probeDistance, speed: probeSpeed) { [weak self] result in
+            Task { @MainActor in
+                self?.probing = false
+                switch result {
+                case .success(let z):
+                    self?.lastProbeZ = z
+                    self?.appendLog(String(format: "probe touch: Z=%.3f", z), received: false)
+                case .failure(let e):
+                    self?.appendLog("probe failed: \(e)", received: false)
+                }
+            }
+        }
+    }
+
+    /// Set the probed surface as work origin Z=0 (common workflow).
+    func setWorkOriginZFromProbe() {
+        guard let c = controller, let z = lastProbeZ else { return }
+        c.setWorkOrigin(coord: 1, x: nil, y: nil, z: z)
+        c.setToolOffset(z)
+    }
+
+    // MARK: Program streaming (§5.3)
+
+    func loadGCode(text: String, name: String) {
+        gcodeText = text
+        gcodeName = name
+        parsed = GCodeParser.parse(text)
+        appendLog("loaded \(name): \(parsed?.segments.count ?? 0) segments, \(parsed?.streamableLines.count ?? 0) lines", received: false)
+    }
+
+    func startStream() {
+        guard motionAllowed, let c = controller, !streaming, let p = parsed else { return }
+        streaming = true
+        appendLog("-- streaming \(gcodeName ?? "program") (\(p.streamableLines.count) lines) --", received: false)
+        c.runProgram(p.streamableLines) { [weak self] result in
+            Task { @MainActor in
+                self?.streaming = false
+                switch result {
+                case .success: self?.appendLog("-- stream complete --", received: false)
+                case .failure(let e): self?.appendLog("-- stream ended: \(e) --", received: false)
+                }
+            }
+        }
+    }
+
+    func pauseStream() { controller?.pause() }
+    func resumeStream() { controller?.resume() }
+
+    func cancelStream() {
+        controller?.cancel(retractZ: true)   // PostCancel.nc: M5 + G53 G0 Z0
+        spindleRunning = false
+        appendLog("-- cancelled (PostCancel: M5 + retract) --", received: false)
+    }
+
+    // MARK: pcb2gcode (Stage B.3)
+
+    func runPCB2Gcode(gerberFront: String?, gerberBack: String?, excellon: String?, outDir: String) {
+        guard FileManager.default.fileExists(atPath: pcb2gcodePath) else {
+            pcbMessage = "pcb2gcode not found at \(pcb2gcodePath) (brew install pcb2gcode)"
+            return
+        }
+        var args = ["--output-dir", outDir, "--metric", "--metricoutput", outDir + "/ngc",
+                    "--zero-start", false.description, "--nog81", "--nog64",
+                    "--mill-diameter", String(format: "%.3f", currentMillDiameter),
+                    "--voronoi", false.description]
+        if let f = gerberFront, !f.isEmpty { args += ["--front", f] }
+        if let b = gerberBack, !b.isEmpty { args += ["--back", b] }
+        if let d = excellon, !d.isEmpty {
+            args += ["--drill", d,
+                     "--drill-feed", "120", "--drill-speed", "8000",
+                     "--drill-downto", "0.5", "--drill-depth", "-1.7"]
+        }
+        args += ["--offset", "0.15", "--zwork", "-0.05", "--zsafe", "2",
+                 "--isolation-width", "0.25", "--feed", String(Int(currentXYFeed)),
+                 "--speed", String(Int(currentSpindleSpeed))]
+        pcbRunning = true
+        pcbMessage = "running pcb2gcode…"
+        let pcbPath = pcb2gcodePath
+        let model = self
+        Task.detached { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: pcbPath)
+            proc.arguments = args
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                let ok = proc.terminationStatus == 0
+                Task { @MainActor in
+                    self?.pcbRunning = false
+                    self?.pcbMessage = ok ? "pcb2gcode OK → \(outDir)" : "pcb2gcode failed:\n" + String(out.suffix(600))
+                    if ok, let self {
+                        // auto-load the front isolation gcode if present
+                        let candidate = outDir + "/" + ((gerberFront as NSString?)?.lastPathComponent.replacingOccurrences(of: ".gbr", with: "") ?? "front") + "_isolated.ngc"
+                        if FileManager.default.fileExists(atPath: candidate),
+                           let text = try? String(contentsOfFile: candidate, encoding: .utf8) {
+                            self.loadGCode(text: text, name: (candidate as NSString).lastPathComponent)
+                        }
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    self?.pcbRunning = false
+                    self?.pcbMessage = "pcb2gcode launch failed: \(error)"
+                }
+            }
+        }
+    }
+
+    private var currentMillVersion: String { selectedMachine?.type == .avrFTDI ? "V1" : (selectedMachine?.type == .armAtmel ? "Pro" : "V2") }
+    var currentMillDiameter: Double { 3.175 }  // 1/8" default; tools carry only feeds/speeds in this JSON
+    var currentXYFeed: Double {
+        library?.tools[safe: selectedToolIndex]?.params(forMill: currentMillVersion)?.xy_feed_rate ?? 350
+    }
+    var currentSpindleSpeed: Double {
+        library?.tools[safe: selectedToolIndex]?.params(forMill: currentMillVersion)?.spindle_speed ?? 12000
+    }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
+
+extension MachineFlags {
+    var isMovingFlag: Bool { !idle }
+}
+
+
+
+================================================
+FILE: Sources/OthermillApp/ContentView.swift
+================================================
+import SwiftUI
+import OthermillCore
+
+struct ContentView: View {
+    @ObservedObject var model: AppModel
+    @State private var logFilter = ""
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 10) {
+                connectionPanel
+                droPanel
+                safetyPanel
+                jogPanel
+                spindlePanel
+                probePanel
+                Spacer()
+            }
+            .padding(10)
+            .frame(minWidth: 360, maxWidth: 420)
+
+            VStack(spacing: 10) {
+                toolpathPanel
+                streamPanel
+                PCBPanel(model: model)
+                logPanel
+            }
+            .padding(10)
+            .frame(minWidth: 700)
+        }
+        .sheet(isPresented: $model.openGCodePanel) {
+            GCodeOpenView(model: model)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // MARK: Connection
+
+    private var connectionPanel: some View {
+        GroupBox("Machine") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Picker("Device", selection: $model.selectedMachine) {
+                        if model.machines.isEmpty {
+                            Text("none found").tag(DiscoveredMachine?.none)
+                        }
+                        ForEach(model.machines, id: \.deviceKey) { m in
+                            Text("\(m.productName.isEmpty ? "Othermill" : m.productName) — \(m.controlPort)")
+                                .tag(DiscoveredMachine?.some(m))
+                        }
+                    }
+                    Button { model.refreshMachines() } label: { Image(systemName: "arrow.clockwise") }
+                }
+                HStack {
+                    if model.connected {
+                        Button("Disconnect", action: model.disconnect).foregroundStyle(.red)
+                    } else {
+                        Button("Connect") { model.connect() }
+                            .disabled(model.selectedMachine == nil)
+                    }
+                    Button("Read settings") { model.readMachineSettings() }
+                        .disabled(!model.connected)
+                    if model.firmwareVersion > 0 {
+                        Text(String(format: "fw %.2f", model.firmwareVersion)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Circle().fill(model.connected ? .green : .gray).frame(width: 10, height: 10)
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: DRO
+
+    private var droPanel: some View {
+        GroupBox("Position (machine coords)") {
+            VStack(spacing: 4) {
+                droRow("X", model.status.mpos.x)
+                droRow("Y", model.status.mpos.y)
+                droRow("Z", model.status.mpos.z)
+                HStack {
+                    Text(String(format: "stat: %d (%@)", model.status.stat.rawValue,
+                                model.status.stat.description)).font(.caption)
+                    Spacer()
+                    Text(String(format: "feed %.0f", model.status.feed)).font(.caption)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .padding(4)
+            .font(.system(.body, design: .monospaced))
+        }
+    }
+
+    private func droRow(_ axis: String, _ v: Double) -> some View {
+        HStack {
+            Text(axis).bold().frame(width: 20)
+            Text(String(format: "%8.3f", v))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    // MARK: Safety
+
+    private var safetyPanel: some View {
+        GroupBox("Safety") {
+            HStack(spacing: 14) {
+                indicator("Cover", !model.flags.interlock,
+                          okText: "closed", badText: "OPEN")
+                indicator("E-Stop", !model.flags.estop,
+                          okText: "ok", badText: "ACTIVE")
+                indicator("ESC", !model.flags.escRebooting,
+                          okText: "nominal", badText: "rebooting")
+                indicator("Homed", model.flags.homed,
+                          okText: "yes", badText: "no")
+                Spacer()
+                Button(role: .destructive) {
+                    model.cancelStream()
+                } label: {
+                    Label("STOP / Cancel", systemImage: "octagon.fill")
+                }
+                .disabled(!model.connected)
+            }
+            .padding(4)
+        }
+    }
+
+    private func indicator(_ name: String, _ ok: Bool, okText: String, badText: String) -> some View {
+        VStack(spacing: 2) {
+            Circle().fill(ok ? .green : .orange).frame(width: 12, height: 12)
+            Text(name).font(.caption2)
+            Text(ok ? okText : badText).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Jog (§6.5 — {"jog<axis>":<machine-coord target>})
+
+    private var jogPanel: some View {
+        GroupBox("Jog") {
+            VStack(spacing: 8) {
+                Picker("Step", selection: $model.jogStep) {
+                    ForEach([0.1, 0.5, 1.0, 5.0, 10.0], id: \.self) { Text(String(format: "%.1f mm", $0)).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                HStack(spacing: 16) {
+                    ForEach(["x", "y", "z"], id: \.self) { axis in
+                        VStack(spacing: 4) {
+                            Text(axis.uppercased()).font(.caption).bold()
+                            if axis == "z" {
+                                jogButton("▲", axis: axis, dir: +1)
+                                jogButton("▼", axis: axis, dir: -1)
+                            } else {
+                                HStack(spacing: 4) {
+                                    jogButton("−", axis: axis, dir: -1)
+                                    jogButton("+", axis: axis, dir: +1)
+                                }
+                            }
+                        }
+                    }
+                    VStack(spacing: 4) {
+                        Text("CONT").font(.caption).bold().foregroundStyle(.secondary)
+                        Button("X+") { model.jogTowardLimit(axis: "x", positive: true) }
+                            .disabled(!model.motionAllowed)
+                        Button("X−") { model.jogTowardLimit(axis: "x", positive: false) }
+                            .disabled(!model.motionAllowed)
+                    }
+                    VStack(spacing: 4) {
+                        Button("Hold") { model.stopJog() }
+                            .disabled(!model.connected)
+                        Button("Home") { model.home() }
+                            .disabled(!model.connected || model.flags.isMovingFlag)
+                    }
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    private func jogButton(_ label: String, axis: String, dir: Double) -> some View {
+        Button(label) { model.jog(axis: axis, direction: dir) }
+            .disabled(!model.motionAllowed)
+            .frame(width: 44)
+    }
+
+    // MARK: Spindle (§6.1 — M3 S<rpm> / M5)
+
+    private var spindlePanel: some View {
+        GroupBox("Spindle") {
+            HStack {
+                Slider(value: $model.spindleRPM, in: 5000...18000, step: 500)
+                    .disabled(!model.connected)
+                Text("\(Int(model.spindleRPM)) rpm").monospacedDigit().frame(width: 90)
+                Button(model.spindleRunning ? "Stop (M5)" : "Start (M3)") { model.spindleToggle() }
+                    .disabled(!model.connected || !model.flags.homed)
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.spindleRunning ? .red : .blue)
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: Probe (§6.4 — G38.2)
+
+    private var probePanel: some View {
+        GroupBox("Z-Probe (G38.2)") {
+            VStack(spacing: 6) {
+                HStack {
+                    Text("Start Z").frame(width: 60, alignment: .leading)
+                    Slider(value: $model.probeStartZ, in: -15...0, step: 0.5)
+                    Text(String(format: "%.1f", model.probeStartZ)).monospacedDigit().frame(width: 44)
+                }
+                HStack {
+                    Text("Distance").frame(width: 60, alignment: .leading)
+                    Slider(value: $model.probeDistance, in: -150 ... -20, step: 5)
+                    Text(String(format: "%.0f", model.probeDistance)).monospacedDigit().frame(width: 44)
+                }
+                HStack {
+                    Text("Speed").frame(width: 60, alignment: .leading)
+                    Slider(value: $model.probeSpeed, in: 20...200, step: 10)
+                    Text(String(format: "%.0f", model.probeSpeed)).monospacedDigit().frame(width: 44)
+                }
+                HStack {
+                    Button(model.probing ? "Probing…" : "Probe Z") { model.probeZ() }
+                        .disabled(!model.motionAllowed || model.probing)
+                    Button("Set Z origin from probe") { model.setWorkOriginZFromProbe() }
+                        .disabled(model.lastProbeZ == nil)
+                    if let z = model.lastProbeZ {
+                        Text(String(format: "touch Z=%.3f", z)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: Toolpath + stream
+
+    private var toolpathPanel: some View {
+        GroupBox("Toolpath — \(model.gcodeName ?? "no file")") {
+            VStack(spacing: 6) {
+                HStack {
+                    Button("Open G-code…") { model.openGCodePanel = true }
+                    if let p = model.parsed {
+                        let boundsText = String(format: "%d moves · bounds X %.1f…%.1f Y %.1f…%.1f",
+                                                p.segments.count, p.bounds.min.x, p.bounds.max.x,
+                                                p.bounds.min.y, p.bounds.max.y)
+                        Text(boundsText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("Tool", selection: $model.selectedToolIndex) {
+                        ForEach(Array((model.library?.tools ?? []).enumerated()), id: \.offset) { i, t in
+                            Text(t.name).tag(i)
+                        }
+                    }
+                    .frame(maxWidth: 260)
+                }
+                ToolpathPreviewView(segments: model.parsed?.segments ?? [],
+                                    limits: model.limits)
+                    .frame(height: 300)
+                    .background(Color.black.opacity(0.85))
+                    .cornerRadius(6)
+            }
+            .padding(4)
+        }
+    }
+
+    private var streamPanel: some View {
+        GroupBox("Stream") {
+            HStack {
+                Button("Run") { model.startStream() }
+                    .disabled(!model.motionAllowed || model.streaming || model.parsed == nil)
+                    .buttonStyle(.borderedProminent)
+                Button("Pause (feedhold !)") { model.pauseStream() }
+                    .disabled(!model.streaming)
+                Button("Resume (~)") { model.resumeStream() }
+                    .disabled(!model.streaming)
+                Spacer()
+                if model.streaming { ProgressView().controlSize(.small) }
+                Text(model.parsed.map { "\($0.streamableLines.count) lines queued via line-mode flow control" } ?? "")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: Log
+
+    private var logPanel: some View {
+        GroupBox {
+            VStack(spacing: 4) {
+                HStack {
+                    TextField("filter", text: $logFilter).textFieldStyle(.roundedBorder)
+                    Text("« received   » sent").font(.caption2).foregroundStyle(.secondary)
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(filteredLog) { line in
+                                Text(line.text)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(line.received ? .green : .primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(line.id)
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .onChange(of: model.logLines.count) { _ in
+                        if let last = model.logLines.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+                .frame(height: 160)
+                .background(Color.black.opacity(0.85))
+                .cornerRadius(6)
+            }
+        }
+    }
+
+    private var filteredLog: [AppModel.LogLine] {
+        logFilter.isEmpty ? model.logLines : model.logLines.filter { $0.text.localizedCaseInsensitiveContains(logFilter) }
+    }
+}
+
+// MARK: G-code open sheet
+
+struct GCodeOpenView: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) var dismiss
+    @State private var url: URL?
+    @State private var text = ""
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("Load G-code (.nc/.tap/.gcode)").font(.headline)
+            HStack {
+                Button("Choose file…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.plainText, .data]
+                    panel.canChooseDirectories = false
+                    if panel.runModal() == .OK, let u = panel.url {
+                        url = u
+                        text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
+                    }
+                }
+                Text(url?.lastPathComponent ?? "no file").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Load") {
+                    if let u = url { model.loadGCode(text: text, name: u.lastPathComponent) }
+                    dismiss()
+                }
+                .disabled(text.isEmpty)
+                Button("Cancel") { dismiss() }
+            }
+        }
+        .padding(24)
+    }
+}
+
+extension CombinedState {
+    var description: String {
+        switch self {
+        case .initializing: return "Initializing"
+        case .ready: return "Ready"
+        case .alarm: return "Alarm"
+        case .stop: return "Stop"
+        case .end: return "End"
+        case .run: return "Run"
+        case .hold: return "Hold"
+        case .probe: return "Probe"
+        case .cycle: return "Cycle"
+        case .homing: return "Homing"
+        case .jog: return "Jog"
+        case .shutdown: return "Shutdown"
+        }
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillApp/OthermillApp.swift
+================================================
+import SwiftUI
+import OthermillCore
+
+@main
+struct OthermillApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var model = AppModel()
+
+    var body: some Scene {
+        WindowGroup("Othermill") {
+            ContentView(model: model)
+                .frame(minWidth: 1180, minHeight: 740)
+        }
+        .windowStyle(.automatic)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open G-code…") { model.openGCodePanel = true }
+                    .keyboardShortcut("o")
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillApp/PCBPanel.swift
+================================================
+import SwiftUI
+import UniformTypeIdentifiers
+import OthermillCore
+
+/// Optional local pcb2gcode integration (Stage B.3).
+struct PCBPanel: View {
+    @ObservedObject var model: AppModel
+    @State private var frontPath = ""
+    @State private var backPath = ""
+    @State private var drillPath = ""
+    @State private var outDir = NSHomeDirectory() + "/othermill-pcb"
+
+    var body: some View {
+        GroupBox("pcb2gcode (Gerber/Excellon → G-code)") {
+            VStack(alignment: .leading, spacing: 6) {
+                fileRow("Front", $frontPath, ext: ["gbr", "gtl"])
+                fileRow("Back", $backPath, ext: ["gbr", "gbl"])
+                fileRow("Drill", $drillPath, ext: ["drl", "xln", "exc"])
+                HStack {
+                    Text("pcb2gcode").font(.caption).frame(width: 70, alignment: .leading)
+                    TextField("path", text: $model.pcb2gcodePath)
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    Text("out").font(.caption)
+                    TextField("dir", text: $outDir).textFieldStyle(.roundedBorder).font(.caption)
+                }
+                HStack {
+                    Button("Generate") { model.runPCB2Gcode(gerberFront: frontPath, gerberBack: backPath, excellon: drillPath, outDir: outDir) }
+                        .disabled(model.pcbRunning || (frontPath.isEmpty && backPath.isEmpty && drillPath.isEmpty))
+                    if model.pcbRunning { ProgressView().controlSize(.small) }
+                    if let msg = model.pcbMessage {
+                        Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    private func fileRow(_ label: String, _ binding: Binding<String>, ext: [String]) -> some View {
+        HStack {
+            Text(label).font(.caption).frame(width: 70, alignment: .leading)
+            TextField("choose file…", text: binding)
+                .textFieldStyle(.roundedBorder).font(.caption)
+            Button("…") {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = ext.compactMap { UTType(filenameExtension: $0) }
+                if panel.runModal() == .OK, let u = panel.url { binding.wrappedValue = u.path }
+            }
+        }
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillApp/ToolpathPreviewView.swift
+================================================
+import SwiftUI
+import SceneKit
+import OthermillCore
+
+/// SceneKit toolpath preview: cut moves green, rapids red, stock box from machine limits.
+struct ToolpathPreviewView: NSViewRepresentable {
+    var segments: [ToolpathSegment]
+    var limits: MachineLimits
+
+    func makeNSView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1)
+        view.allowsCameraControl = true
+        view.antialiasingMode = .multisampling4X
+        view.autoenablesDefaultLighting = true
+        rebuildScene(into: view)
+        return view
+    }
+
+    func updateNSView(_ view: SCNView, context: Context) {
+        let key = segments.count
+        if context.coordinator.lastSegmentCount != key {
+            context.coordinator.lastSegmentCount = key
+            rebuildScene(into: view)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var lastSegmentCount = -1
+    }
+
+    private func rebuildScene(into view: SCNView) {
+        let scene = SCNScene()
+
+        // machine volume from soft limits
+        let stock = SCNBox(width: max(1, limits.max.x - limits.min.x),
+                           height: max(1, limits.max.z - limits.min.z),
+                           length: max(1, limits.max.y - limits.min.y),
+                           chamferRadius: 0)
+        stock.firstMaterial?.diffuse.contents = NSColor(calibratedWhite: 0.25, alpha: 0.25)
+        stock.firstMaterial?.isDoubleSided = true
+        let stockNode = SCNNode(geometry: stock)
+        let cx = (limits.max.x + limits.min.x) / 2
+        let cy = (limits.max.y + limits.min.y) / 2
+        let cz = (limits.max.z + limits.min.z) / 2
+        stockNode.position = SCNVector3(cx, cz, cy)   // SceneKit Y-up; map machine Z→Y, Y→Z
+        scene.rootNode.addChildNode(stockNode)
+
+        // grid at Z min
+        let grid = SCNGeometry.grid(width: limits.max.x - limits.min.x,
+                                    length: limits.max.y - limits.min.y,
+                                    divisions: 10)
+        grid.firstMaterial?.diffuse.contents = NSColor(calibratedWhite: 0.35, alpha: 1)
+        let gridNode = SCNNode(geometry: grid)
+        gridNode.position = SCNVector3(cx, limits.min.z, cy)
+        scene.rootNode.addChildNode(gridNode)
+
+        // split segments into rapid/cut polylines
+        func addPath(_ segs: [ToolpathSegment], _ color: NSColor) {
+            guard !segs.isEmpty else { return }
+            var verts: [SCNVector3] = []
+            var idx: [Int32] = []
+            for s in segs {
+                let base = Int32(verts.count)
+                verts.append(SCNVector3(s.from.x, s.from.z, s.from.y))
+                verts.append(SCNVector3(s.to.x, s.to.z, s.to.y))
+                idx.append(base); idx.append(base + 1)
+            }
+            let src = SCNGeometrySource(vertices: verts)
+            let elem = SCNGeometryElement(indices: idx, primitiveType: .line)
+            let geo = SCNGeometry(sources: [src], elements: [elem])
+            geo.firstMaterial?.diffuse.contents = color
+            geo.firstMaterial?.lightingModel = .constant
+            scene.rootNode.addChildNode(SCNNode(geometry: geo))
+        }
+
+        addPath(segments.filter { $0.rapid }, NSColor.systemRed)
+        addPath(segments.filter { !$0.rapid }, NSColor.systemGreen)
+
+        // camera framing
+        let center = SIMD3<Double>(cx, cz, cy)
+        let dist = max(150, Double(max(limits.max.x, limits.max.y)) * 2.2)
+        let camera = SCNCamera()
+        camera.zFar = 5000
+        let camNode = SCNNode()
+        camNode.camera = camera
+        camNode.position = SCNVector3(center.x + dist * 0.7, center.y + dist * 0.6, center.z + dist * 0.7)
+        camNode.look(at: SCNVector3(center.x, center.y, center.z))
+        scene.rootNode.addChildNode(camNode)
+
+        view.scene = scene
+    }
+}
+
+extension SCNGeometry {
+    static func grid(width: Double, length: Double, divisions: Int) -> SCNGeometry {
+        var verts: [SCNVector3] = []
+        var idx: [Int32] = []
+        let hw = width / 2, hl = length / 2
+        for i in 0...divisions {
+            let t = -hw + width * Double(i) / Double(divisions)
+            verts.append(SCNVector3(t, 0, -hl)); verts.append(SCNVector3(t, 0, hl))
+            idx.append(Int32(verts.count - 2)); idx.append(Int32(verts.count - 1))
+            let u = -hl + length * Double(i) / Double(divisions)
+            verts.append(SCNVector3(-hw, 0, u)); verts.append(SCNVector3(hw, 0, u))
+            idx.append(Int32(verts.count - 2)); idx.append(Int32(verts.count - 1))
+        }
+        let src = SCNGeometrySource(vertices: verts)
+        let elem = SCNGeometryElement(indices: idx, primitiveType: .line)
+        return SCNGeometry(sources: [src], elements: [elem])
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Discovery/MachineDiscovery.swift
+================================================
+import Foundation
+
+#if canImport(IOKit)
+import IOKit
+import IOKit.serial
+
+/// Machine families (protocol spec §1).
+public enum TinyGType: Int, Sendable, CaseIterable {
+    case avrFTDI = 1     // 0403:* + "/FT230X" in registry path
+    case armOpenMoko = 2 // 1D50:606D composite (control + data interfaces)
+    case armAtmel = 3    // 03EB:6124
+
+    public var arch: MachineArch { self == .avrFTDI ? .avr : .arm }
+    public var label: String { self == .avrFTDI ? "AVR" : "ARM" }
+}
+
+/// One discovered serial-capable USB interface.
+public struct DiscoveredPort: Sendable, Hashable {
+    public var path: String           // /dev/cu.…
+    public var registryPath: String   // IOService plane path
+    public var interfaceNumber: Int?  // IOUSBHostInterface bInterfaceNumber
+    public var vendorID: Int
+    public var productID: Int
+    public var serialNumber: String
+    public var productName: String
+    public var locationID: UInt64
+}
+
+// IOKit serial constants are not exported to Swift — values from IOKit/serial/IOSerialKeys.h
+// and IOKit/usb/IOUSBKeys.h (verified against the qextserialport source usage).
+private let kIOSerialBSDServiceValue = "IOSerialBSDClient"
+private let kIOSerialBSDTypeKey = "IOSerialBSDType"
+private let kIOSerialBSDAllTypes = "IOSerialBSDClientType"
+private let kUSBSerialNumberStringKey = "USB Serial Number"
+private let kUSBVendorIDKey = "idVendor"
+private let kUSBProductIDKey = "idProduct"
+
+/// A complete machine: grouped ports with roles assigned (§1.2).
+public struct DiscoveredMachine: Sendable, Hashable {
+    public var type: TinyGType
+    public var controlPort: String
+    public var dataPort: String?
+    public var serialNumber: String
+    public var productName: String
+    public var locationID: UInt64
+
+    public var deviceKey: String { "\(type.rawValue):\(serialNumber):\(locationID)" }
+}
+
+public enum MachineDiscovery {
+
+    /// VID/PID match table (§1.1).
+    public static func tinyGType(vid: Int, pid: Int, registryPath: String) -> TinyGType? {
+        if vid == 0x1D50 && pid == 0x606D { return .armOpenMoko }
+        if vid == 0x0403 { // any FTDI PID — but the app requires FT230X in the path
+            return registryPath.contains("FT230X") ? .avrFTDI : nil
+        }
+        if vid == 0x03EB && pid == 0x6124 { return .armAtmel }
+        return nil
+    }
+
+    /// Enumerates IOSerialBSDClient services + AppleUSBCDC (mirrors
+    /// QextSerialEnumeratorPrivate::getPortsInfoOSX).
+    public static func ports() -> [DiscoveredPort] {
+        var result: [DiscoveredPort] = []
+        let master = kIOMainPortDefault
+        if let dict = IOServiceMatching(kIOSerialBSDServiceValue) {
+            var d = dict as! [String: Any]
+            d[kIOSerialBSDTypeKey] = kIOSerialBSDAllTypes
+            result += iterate(d as CFDictionary, master)
+        }
+        if let dict = IOServiceNameMatching("AppleUSBCDC") {
+            result += iterate(dict, master)
+        }
+        // de-dup by path
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.path).inserted }
+    }
+
+    private static func iterate(_ matching: CFDictionary, _ master: io_service_t) -> [DiscoveredPort] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(master, matching, &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var ports: [DiscoveredPort] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            if let p = portInfo(service) { ports.append(p) }
+        }
+        return ports
+    }
+
+    private static func portInfo(_ service: io_service_t) -> DiscoveredPort? {
+        // callout device: /dev/cu.…
+        guard let pathCF = IORegistryEntryCreateCFProperty(service, kIOCalloutDeviceKey as CFString,
+                                                           kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String else { return nil }
+
+        var registryPath = ""
+        if let pathName = IORegistryEntryCreateCFProperty(service, "IORegistryEntryName" as CFString,
+                                                          kCFAllocatorDefault, 0) {
+            _ = pathName.takeRetainedValue()
+        }
+        var ioPath = [CChar](repeating: 0, count: 512)
+        if IORegistryEntryGetPath(service, kIOServicePlane, &ioPath) == KERN_SUCCESS {
+            registryPath = String(cString: ioPath)
+        }
+
+        var ifaceNumber: Int?
+        var vid = 0, pid = 0
+        var serial = "", productName = ""
+        var location: UInt64 = 0
+
+        // walk up to the USB interface + device
+        var parent: io_registry_entry_t = 0
+        var current = service
+        while IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS {
+            if current != service { IOObjectRelease(current) }
+            current = parent
+            if ifaceNumber == nil,
+               let num = IORegistryEntryCreateCFProperty(parent, "bInterfaceNumber" as CFString,
+                                                          kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber {
+                ifaceNumber = num.intValue
+            }
+            if let num = IORegistryEntryCreateCFProperty(parent, kUSBVendorIDKey as CFString,
+                                                          kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber, vid == 0 {
+                vid = num.intValue
+            }
+            if let num = IORegistryEntryCreateCFProperty(parent, kUSBProductIDKey as CFString,
+                                                          kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber, pid == 0 {
+                pid = num.intValue
+            }
+            if let num = IORegistryEntryCreateCFProperty(parent, "locationID" as CFString,
+                                                          kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber, location == 0 {
+                location = num.uint64Value
+            }
+            if let s = IORegistryEntryCreateCFProperty(parent, kUSBSerialNumberStringKey as CFString,
+                                                        kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? String, serial.isEmpty {
+                serial = s
+            }
+            if let s = IORegistryEntryCreateCFProperty(parent, "USB Product Name" as CFString,
+                                                        kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? String, productName.isEmpty {
+                productName = s
+            }
+            if vid != 0 && pid != 0 && ifaceNumber != nil { break }
+        }
+        if current != service { IOObjectRelease(current) }
+
+        return DiscoveredPort(path: pathCF, registryPath: registryPath,
+                              interfaceNumber: ifaceNumber, vendorID: vid, productID: pid,
+                              serialNumber: serial, productName: productName, locationID: location)
+    }
+
+    /// Groups ports into complete machines (§1.2).
+    public static func machines() -> [DiscoveredMachine] {
+        var byKey: [String: (type: TinyGType, control: String?, data: String?,
+                             serial: String, name: String, location: UInt64)] = [:]
+        for port in ports() {
+            guard let type = tinyGType(vid: port.vendorID, pid: port.productID,
+                                       registryPath: port.registryPath) else { continue }
+            let key: String
+            switch type {
+            case .avrFTDI:
+                // deviceKey: text after "/FT230X/" in the registry path
+                if let r = port.registryPath.range(of: "/FT230X/") {
+                    key = String(port.registryPath[r.upperBound...])
+                } else { key = port.serialNumber + port.registryPath }
+            case .armOpenMoko, .armAtmel:
+                // deviceKey: first path section of the interface key (device node)
+                let segs = port.registryPath.split(separator: "/").map(String.init)
+                key = segs.count >= 2 ? segs[segs.count - 2] : port.serialNumber
+            }
+            var entry = byKey[key] ?? (type, nil, nil, port.serialNumber, port.productName, 0)
+            switch type {
+            case .avrFTDI, .armAtmel:
+                entry.control = port.path
+            case .armOpenMoko:
+                if port.interfaceNumber == 0 { entry.control = port.path }
+                else if port.interfaceNumber == 1 { entry.data = port.path }
+            }
+            entry.serial = entry.serial.isEmpty ? port.serialNumber : entry.serial
+            entry.name = entry.name.isEmpty ? port.productName : entry.name
+            entry.location = port.locationID
+            byKey[key] = entry
+        }
+        var machines: [DiscoveredMachine] = []
+        for (_, e) in byKey {
+            guard let control = e.control else { continue }
+            let complete: Bool
+            switch e.type {
+            case .armOpenMoko: complete = e.data != nil
+            case .avrFTDI, .armAtmel: complete = true
+            }
+            guard complete else { continue }
+            machines.append(DiscoveredMachine(type: e.type, controlPort: control,
+                                              dataPort: e.data, serialNumber: e.serial,
+                                              productName: e.name, locationID: e.location))
+        }
+        return machines.sorted { $0.controlPort < $1.controlPort }
+    }
+}
+#endif
+
+
+
+================================================
+FILE: Sources/OthermillCore/GCode/GCodeParser.swift
+================================================
+import Foundation
+
+/// Parsed motion segment for 3D preview.
+public struct ToolpathSegment: Sendable {
+    public var from: SIMD3<Double>
+    public var to: SIMD3<Double>
+    public var rapid: Bool      // G0 → rapid (different color)
+    public var line: Int
+}
+
+public struct ParsedProgram: Sendable {
+    public var segments: [ToolpathSegment] = []
+    public var spindleOnLines: [(line: Int, rpm: Int)] = []
+    public var bounds: (min: SIMD3<Double>, max: SIMD3<Double>) = (SIMD3(0, 0, 0), SIMD3(0, 0, 0))
+    public var lineCount = 0
+    /// Only lines that should be streamed (comments/blank lines dropped upstream too).
+    public var streamableLines: [String] = []
+}
+
+/// Minimal G-code interpreter for toolpath preview + streaming prep.
+/// Supports G0/G1/G2/G3 (IJ arc form), G90/G91, G20/G21, G53, M3/M5.
+public enum GCodeParser {
+    public static func parse(_ text: String) -> ParsedProgram {
+        var p = ParsedProgram()
+        var pos = SIMD3<Double>(0, 0, 0)
+        var absolute = true
+        var mm = true
+        var machineCoords = false   // G53 prefix
+        var feed = 0.0
+
+        func coord(_ raw: Double, axis: Int) -> Double {
+            if machineCoords { return raw }
+            if absolute { return raw }
+            switch axis {
+            case 0: return pos.x + raw
+            case 1: return pos.y + raw
+            default: return pos.z + raw
+            }
+        }
+        func scale(_ v: Double) -> Double { mm ? v : v * 25.4 }
+
+        for (idx, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+            p.lineCount = idx + 1
+            var line = rawLine
+            if let semi = line.firstIndex(of: ";") { line = String(line[..<semi]) }
+            // strip (…) comments
+            while let o = line.firstIndex(of: "("), let c = line.firstIndex(of: ")"), o < c {
+                line.removeSubrange(o...c)
+            }
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { continue }
+            p.streamableLines.append(rawLine)
+
+            let upper = t.uppercased()
+            let words = tokenize(upper)
+
+            if upper.contains("G53") { machineCoords = true }
+            if words.contains(where: { $0.0 == "G" && ($0.1 == 90) }) { absolute = true }
+            if words.contains(where: { $0.0 == "G" && ($0.1 == 91) }) { absolute = false }
+            if words.contains(where: { $0.0 == "G" && ($0.1 == 20) }) { mm = false }
+            if words.contains(where: { $0.0 == "G" && ($0.1 == 21) }) { mm = true }
+            if let f = words.first(where: { $0.0 == "F" })?.1 { feed = f }
+
+            if let s = words.first(where: { $0.0 == "S" })?.1, words.contains(where: { $0.0 == "M" && ($0.1 == 3 || $0.1 == 03) }) {
+                p.spindleOnLines.append((idx, Int(s)))
+            }
+
+            let motion = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int($0.1)) }
+            let hasAxis = words.contains { "XYZ" .contains($0.0) }
+            guard let m = motion, hasAxis else {
+                machineCoords = false
+                continue
+            }
+            var target = pos
+            var got = false
+            for (letter, value) in words {
+                switch letter {
+                case "X": target.x = coord(scale(value), axis: 0); got = true
+                case "Y": target.y = coord(scale(value), axis: 1); got = true
+                case "Z": target.z = coord(scale(value), axis: 2); got = true
+                default: break
+                }
+            }
+            if got {
+                p.segments.append(ToolpathSegment(from: pos, to: target,
+                                                  rapid: Int(m.1) == 0, line: idx))
+                pos = target
+            }
+            // arcs approximated as straight chord for preview bounds (v1)
+            machineCoords = false
+        }
+
+        var mn = SIMD3(Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude)
+        var mx = -mn
+        for s in p.segments {
+            for pt in [s.from, s.to] {
+                mn.x = min(mn.x, pt.x); mn.y = min(mn.y, pt.y); mn.z = min(mn.z, pt.z)
+                mx.x = max(mx.x, pt.x); mx.y = max(mx.y, pt.y); mx.z = max(mx.z, pt.z)
+            }
+        }
+        if p.segments.isEmpty { mn = SIMD3<Double>(0, 0, 0); mx = SIMD3<Double>(0, 0, 0) }
+        p.bounds = (mn, mx)
+        return p
+    }
+
+    /// Splits a line into (letter, value) words, e.g. "G1 X10.5 F100" → [("G",1),("X",10.5),("F",100)]
+    static func tokenize(_ line: String) -> [(Character, Double)] {
+        var out: [(Character, Double)] = []
+        var letter: Character?
+        var num = ""
+        for ch in line {
+            if ch.isLetter {
+                if let l = letter, !num.isEmpty {
+                    out.append((l, Double(num) ?? 0))
+                    num = ""
+                }
+                letter = ch
+            } else if ch.isNumber || ch == "." || ch == "-" {
+                num.append(ch)
+            }
+        }
+        if let l = letter, !num.isEmpty { out.append((l, Double(num) ?? 0)) }
+        return out
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Protocol/FlowController.swift
+================================================
+import Foundation
+
+/// Line classification, mirroring the original app's `OLineType` [BIN].
+public enum LineType: Int32, Sendable {
+    case gcode = 1          // config / gcode line
+    case comment = 2        // comment-only line: written locally, never transmitted
+    case motion = 3         // motion line (G0/G1/G2/G3 with axis words)
+    case request = 4        // init/status request {"sr":""} etc. (sent with \r by sendInit)
+    case feedholdRaw = 5    // "!\n" / "~\n" — always admitted
+}
+
+public enum MachineArch: Sendable {
+    case avr    // tinyGType 1
+    case arm    // tinyGType 2/3
+}
+
+/// Admission control + response accounting, faithful to the decompiled
+/// `OTinyGWriter` behavior (protocol spec §5.3).
+public struct FlowController: Sendable {
+    public var arch: MachineArch
+
+    // Character-counting window (AVR)
+    public var charWindow: Int      // free chars in machine RX buffer
+    // Line-mode window (ARM)
+    public var pendingBytes: Int    // bytes sent but not yet processed
+    public var lineCredits: Int     // motion look-ahead credits, 28 total
+    public var awaitingInitResponse: Bool
+    public var killFlag: Bool
+
+    public static let plannerCredits = 28
+    public static let charWindowMax = 255
+    public static let charWindowReserve = 52
+    public static let pendingBytesMax = 1000 // app checks < 1001
+
+    public init(arch: MachineArch) {
+        self.arch = arch
+        charWindow = arch == .avr ? 0 : Self.charWindowMax
+        pendingBytes = 0
+        lineCredits = Self.plannerCredits
+        awaitingInitResponse = false
+        killFlag = false
+    }
+
+    public mutating func clearFlowControlState() {
+        lineCredits = Self.plannerCredits
+        pendingBytes = 0
+        awaitingInitResponse = false
+    }
+
+    /// Whether `line` may be transmitted now. Returns an advisory negative
+    /// "wait" code or 0 when admitted (codes mirror the original enum).
+    public mutating func canSend(_ line: String, type: LineType) -> Int {
+        if killFlag { return -1 }
+        switch type {
+        case .feedholdRaw:
+            return 0
+        case .comment:
+            return -5 // handled locally by the caller (didWriteLine, not transmitted)
+        case .motion:
+            if line.isEmpty { return -5 }
+            if awaitingInitResponse && pendingBytes > 0 { return -1 }
+            if lineCredits < Self.plannerCredits { return -7 }
+            if pendingBytes >= Self.pendingBytesMax { return -1 }
+            return 0
+        case .gcode:
+            if line.isEmpty { return -5 }
+            if lineCredits < 5 { return -3 }
+            if awaitingInitResponse && pendingBytes > 0 { return -1 }
+            if arch == .avr {
+                if charWindow < Self.charWindowMax,
+                   charWindow - line.utf8.count < Self.charWindowReserve {
+                    return -2
+                }
+                return killFlag ? -1 : 0
+            }
+            if pendingBytes >= Self.pendingBytesMax { return -1 }
+            return 0
+        case .request:
+            if awaitingInitResponse && pendingBytes > 0 { return -1 }
+            if arch == .arm && pendingBytes >= Self.pendingBytesMax { return -1 }
+            if arch == .avr {
+                if charWindow < Self.charWindowMax,
+                   charWindow - line.utf8.count < Self.charWindowReserve {
+                    return -2
+                }
+            }
+            return 0
+        }
+    }
+
+    /// Called when a line has actually been written to the port.
+    public mutating func didSend(_ line: String, type: LineType) {
+        if line.contains("%") {
+            // flush boundary: dumps buffers and re-arms after 1 s in the app
+            clearFlowControlState()
+            killFlag = true
+            return
+        }
+        awaitingInitResponse = (type == .request)
+        guard type != .feedholdRaw else { return }
+        pendingBytes += line.utf8.count
+        if type == .motion { lineCredits -= 1 }
+    }
+
+    /// Called when a footer `f:[protocol, status, linelen]` arrives.
+    /// `status` is returned for propagation (mirrors processResponseFlags).
+    public mutating func processFooter(protocolVersion: Int, status: Int, processedLength: Int) -> Int {
+        if protocolVersion != 1 {
+            // "mismatched protocol version error" — warn, continue
+        }
+        if processedLength > 0 {
+            if arch == .avr {
+                charWindow = min(Self.charWindowMax, charWindow + processedLength)
+            }
+            pendingBytes = max(0, pendingBytes - processedLength)
+            lineCredits = min(Self.plannerCredits, lineCredits + 1)
+        }
+        awaitingInitResponse = false
+        return status
+    }
+
+    /// `{"qr":<buffers>}` restores motion credits directly.
+    public mutating func processQueueReport(buffersAvailable: Int) {
+        lineCredits = min(Self.plannerCredits, max(lineCredits, buffersAvailable))
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Protocol/MachineController.swift
+================================================
+import Foundation
+
+/// Thread-safe JSON extraction of Int/Double/String fields.
+enum J {
+    static func number(_ obj: [String: Any], _ key: String) -> Double? {
+        (obj[key] as? NSNumber)?.doubleValue
+    }
+    static func string(_ obj: [String: Any], _ key: String) -> String? {
+        obj[key] as? String
+    }
+    static func object(_ obj: [String: Any], _ key: String) -> [String: Any]? {
+        obj[key] as? [String: Any]
+    }
+}
+
+/// High-level machine controller — clean-room reimplementation of the
+/// OTinyG / OTinyGWriter / OMachineState trio (protocol spec §§4–7).
+public final class MachineController: @unchecked Sendable {
+
+    public let machine: DiscoveredMachine
+    private let port: PosixSerialPort
+    private let templates: NCTemplates
+    private var flow: FlowController
+    private let lock = NSLock()
+
+    // State
+    public private(set) var flags = MachineFlags()
+    public private(set) var status = StatusReport()
+    public private(set) var limits = MachineLimits()
+    public private(set) var firmwareVersion: Double = 0
+    public private(set) var toolOffset: Double?
+    public private(set) var cachedToolUUID: String?
+    private var estopWasActive = false
+    private var initWasRunning = false
+
+    // Streaming
+    private var queue: [(String, LineType)] = []
+    private var streaming = false
+    private var streamFinished: ((Result<Void, Error>) -> Void)?
+    private var initCompletion: (() -> Void)?
+    private var probeCompletion: ((Result<MachinePosition, Error>) -> Void)?
+    private var probeTarget: MachinePosition = MachinePosition()
+    private var configReadCount = 0
+    private var configReadCompletion: (() -> Void)?
+
+    // Callbacks
+    public var onEvent: ((String) -> Void)?
+    public var onFlagsChanged: ((MachineFlags) -> Void)?
+    public var onStatus: ((StatusReport) -> Void)?
+    public var onLog: ((String, Bool) -> Void)?   // (line, isReceived)
+
+    public init(machine: DiscoveredMachine, templates: NCTemplates) {
+        self.machine = machine
+        self.templates = templates
+        self.port = PosixSerialPort(path: machine.controlPort)
+        self.flow = FlowController(arch: machine.type.arch)
+        port.onLine = { [weak self] line in self?.handleLine(line) }
+        port.onError = { [weak self] msg in self?.log(msg, received: false) }
+    }
+
+    private func log(_ line: String, received: Bool) { onLog?(line, received) }
+    private func event(_ s: String) { onEvent?(s) }
+
+    private func updateFlags(_ mutate: (inout MachineFlags) -> Void) {
+        lock.lock()
+        mutate(&flags)
+        let f = flags
+        lock.unlock()
+        onFlagsChanged?(f)
+    }
+
+    // MARK: - Connection lifecycle (§4.1)
+
+    @discardableResult
+    public func connect() -> Bool {
+        guard port.open() else { return false }
+        flow = FlowController(arch: machine.type.arch)
+        lock.lock(); flags = MachineFlags(); status = StatusReport(); lock.unlock()
+        updateFlags { $0.connected = true }
+        log("Opening connection to \(machine.type.label) device", received: false)
+        if machine.type == .avrFTDI {
+            sendInit("rx")
+        }
+        machineInit()
+        return true
+    }
+
+    public func disconnect() {
+        streaming = false
+        port.close()
+        updateFlags { $0.connected = false; $0.idle = true }
+    }
+
+    public var isConnected: Bool { port.isOpen }
+
+    /// `sendInit` — transmits `{"<name>":""}\r` (§4.2).
+    private func sendInit(_ name: String) {
+        let line = "{\"" + name + "\":\"\"}\r"
+        port.write(Array(line.utf8))
+        lock.lock()
+        flow.didSend(line, type: .request)
+        lock.unlock()
+        log(line, received: false)
+    }
+
+    /// machineInit (§4.3): render MachineInit.nc and enqueue with priority.
+    public func machineInit() {
+        updateFlags { $0.initializing = true; $0.idle = true }
+        initWasRunning = true
+        let g2 = machine.type == .armOpenMoko
+        let lines = templates.machineInit(g2: g2)
+        enqueue(lines.map { ($0, LineType.gcode) })
+        // El Capitan quirk: a bare M30 after init (only on 10.11)
+        if ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 10, minorVersion: 12, patchVersion: 0)) == false {
+            enqueue([("M30", .gcode)])
+        }
+        // follow with a status refresh + settings read for limits
+        enqueue(templates.refreshStatus.map { ($0, LineType.request) })
+        enqueue(templates.requestSettings.map { ($0, LineType.request) })
+    }
+
+    // MARK: - Queue / streaming (§5.3)
+
+    public func enqueue(_ lines: [(String, LineType)]) {
+        lock.lock()
+        queue.append(contentsOf: lines)
+        lock.unlock()
+        pump()
+    }
+
+    /// Stream a G-code program (lines already normalized).
+    public func runProgram(_ lines: [String], completion: ((Result<Void, Error>) -> Void)? = nil) {
+        guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
+        lock.lock()
+        if streaming {
+            lock.unlock()
+            completion?(.failure(CoreError.unsupported("job already streaming")))
+            return
+        }
+        streaming = true
+        streamFinished = completion
+        queue.append(contentsOf: lines.map { ($0, Self.classify($0)) })
+        lock.unlock()
+        pump()
+    }
+
+    /// Classify a gcode line (comment vs motion vs other) per §5.3.
+    public static func classify(_ line: String) -> LineType {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty || t.hasPrefix("(") || t.hasPrefix(";") || t.hasPrefix("%") && t.count <= 1 {
+            return .comment
+        }
+        let upper = t.uppercased()
+        let motionWords = ["G0", "G1", "G2", "G3", "G00", "G01", "G02", "G03"]
+        for mw in motionWords where upper.hasPrefix(mw) {
+            // must carry an axis word to be "motion"
+            if upper.contains("X") || upper.contains("Y") || upper.contains("Z") || upper.contains("A") {
+                return .motion
+            }
+        }
+        return .gcode
+    }
+
+    private func pump() {
+        guard isConnected else { return }
+        while true {
+            lock.lock()
+            guard !queue.isEmpty else {
+                let wasStreaming = streaming
+                let finished = streamFinished
+                if wasStreaming && queue.isEmpty {
+                    streaming = false
+                    streamFinished = nil
+                }
+                lock.unlock()
+                if wasStreaming, let finished { finished(.success(())) }
+                return
+            }
+            let (line, type) = queue[0]
+            let verdict = flow.canSend(line, type: type)
+            if verdict == 0 {
+                queue.removeFirst()
+                lock.unlock()
+                writeLine(line, type: type)
+            } else if verdict == -5 {
+                // consumed locally (comment)
+                queue.removeFirst()
+                lock.unlock()
+                log(line, received: false)
+            } else {
+                lock.unlock()
+                // blocked: retry shortly (app uses a QTimer pump)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.pump()
+                }
+                return
+            }
+        }
+    }
+
+    private func writeLine(_ line: String, type: LineType) {
+        var payload = line
+        if type == .request || type == .feedholdRaw {
+            if !payload.hasSuffix("\r") && type == .request { payload += "\n" }
+        } else if !payload.hasSuffix("\n") {
+            payload += "\n"
+        }
+        port.write(Array(payload.utf8))
+        lock.lock()
+        flow.didSend(payload, type: type)
+        lock.unlock()
+        log(payload, received: false)
+    }
+
+    // MARK: - Receive path (§5.2)
+
+    private func handleLine(_ line: String) {
+        log(line, received: true)
+        guard let data = line.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              !obj.isEmpty else { return }
+
+        if let r = J.object(obj, "r") {
+            var statusCode = 0
+            if let f = obj["f"] as? [Any], f.count >= 3 {
+                let proto = (f[0] as? NSNumber)?.intValue ?? 1
+                let st = (f[1] as? NSNumber)?.intValue ?? 0
+                let linelen = (f[2] as? NSNumber)?.intValue ?? 0
+                lock.lock()
+                statusCode = flow.processFooter(protocolVersion: proto, status: st, processedLength: linelen)
+                lock.unlock()
+            }
+            _ = processResponse(r, statusCode)
+        }
+        if let sr = J.object(obj, "sr") {
+            processStatusResponse(sr)
+        }
+        if let prb = J.object(obj, "prb") {
+            processProbe(prb)
+        }
+        if let qr = obj["qr"] as? NSNumber {
+            lock.lock(); flow.processQueueReport(buffersAvailable: qr.intValue); lock.unlock()
+        }
+        if let er = J.object(obj, "er") {
+            let st = J.number(er, "st").map { Int($0) } ?? 0
+            let msg = J.string(er, "msg") ?? ""
+            log("ER \(st) \(msg)", received: true)
+        }
+    }
+
+    private func processResponse(_ r: [String: Any], _ code: Int) -> Int {
+        var code = code
+        // nested sr
+        if let sr = J.object(r, "sr") { processStatusResponse(sr) }
+        // msg + code 3 → suppress (spec §3.2)
+        if J.string(r, "msg") != nil && code == 3 { code = 0 }
+        // sys → firmware version
+        if let sys = J.object(r, "sys"), let fb = J.number(sys, "fb") {
+            firmwareVersion = fb
+        }
+        // axis config → soft limits ({"x":{...,"max":110,"min":-110,...}})
+        readAxisConfig(r, axisKey: "x", apply: { self.limits.min.x = $0; self.limits.max.x = $1 })
+        readAxisConfig(r, axisKey: "y", apply: { self.limits.min.y = $0; self.limits.max.y = $1 })
+        readAxisConfig(r, axisKey: "z", apply: { self.limits.min.z = $0; self.limits.max.z = $1 })
+        // g55 → tool offset
+        if let g55 = J.object(r, "g55"), let c = J.number(g55, "c") {
+            toolOffset = c
+        }
+        // jid → cached job id (4 words) — joined as hex string
+        if r.keys.contains(where: { $0.hasPrefix("jid") }) {
+            let words = ["jida", "jidb", "jidc", "jidd"].compactMap { J.number(r, $0).map { String(UInt64(bitPattern: Int64($0)), radix: 16) } }
+            if words.count == 4 { cachedToolUUID = words.joined(separator: "-") }
+        }
+        // settings read progress
+        lock.lock()
+        let count = configReadCount
+        let completion = configReadCompletion
+        lock.unlock()
+        if count > 0 {
+            lock.lock(); configReadCount -= 1; lock.unlock()
+            if count == 1, let completion {
+                configReadCompletion = nil
+                DispatchQueue.global().async { completion() }
+            }
+        }
+        // init completion: once the sr:null / fxa reads come back we consider init done
+        if initWasRunning && (r.keys.contains("sr") || r.keys.contains("fxa") || r.keys.contains("udd")) {
+            initWasRunning = false
+            updateFlags { $0.initializing = false }
+            event("initialized")
+            fireOnce("initialized")
+            if let cb = initCompletion {
+                initCompletion = nil
+                DispatchQueue.global().async { cb() }
+            }
+        }
+        return code
+    }
+
+    private func readAxisConfig(_ r: [String: Any], axisKey: String,
+                                apply: @escaping (Double, Double) -> Void) {
+        guard let axis = J.object(r, axisKey) else { return }
+        // g2core axis object: {"max":…,"min":…} (settings may nest under "max"/"min" directly)
+        let minV = J.number(axis, "min")
+        let maxV = J.number(axis, "max")
+        if let mn = minV, let mx = maxV, mx != 0 || mn != 0 {
+            apply(mn, mx)
+        }
+    }
+
+    private func processStatusResponse(_ sr: [String: Any]) {
+        lock.lock()
+        var s = status
+        if let stat = J.number(sr, "stat") {
+            s.stat = CombinedState(rawValue: Int(stat)) ?? .initializing
+            updateFlags { $0.idle = !(s.stat.isMoving) }
+        }
+        if let x = J.number(sr, "mpox") { s.mpos.x = x }
+        if let y = J.number(sr, "mpoy") { s.mpos.y = y }
+        if let z = J.number(sr, "mpoz") { s.mpos.z = z }
+        if let x = J.number(sr, "posx") { s.pos.x = x }
+        if let y = J.number(sr, "posy") { s.pos.y = y }
+        if let z = J.number(sr, "posz") { s.pos.z = z }
+        if let f = J.number(sr, "feed") { s.feed = f }
+        if let sp = J.number(sr, "sps") { s.spindleSpeed = sp }
+        if let h = J.number(sr, "home") { s.homedFlags = UInt(max(0, h)) }
+        s.raw = sr.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+        status = s
+        lock.unlock()
+        onStatus?(s)
+
+        // safety fields (§5.2)
+        if let ilck = J.number(sr, "ilck") {
+            updateFlags { $0.interlock = (ilck != 0) }
+        }
+        if let safe = J.number(sr, "safe"), sr["safe"] != nil, !(safe.isNaN) {
+            let bits = Int(safe)
+            updateFlags {
+                $0.interlock = (bits & 0x1) != 0   // 0x1 = INTERLOCK OPEN
+                $0.escRebooting = (bits & 0x2) != 0 // app maps ESC offline → rebooting
+            }
+        }
+        if let estpRaw = sr["estp"], let estp = (estpRaw as? NSNumber)?.intValue {
+            processEstop(estp)
+        }
+        if sr["estpc"] != nil {
+            // ack response — re-read status
+            requestSR()
+        }
+        if let home = J.number(sr, "home") {
+            let homedNow = home != 0
+            var wasHomed = false
+            lock.lock()
+            wasHomed = flags.homed
+            flags.homed = homedNow
+            lock.unlock()
+            if homedNow && !wasHomed { fireOnce("homed") }
+        }
+    }
+
+    private func fireOnce(_ name: String) {
+        var handlers: [() -> Void] = []
+        lock.lock()
+        onceHandlers.removeAll { key, cb in
+            if key == name { handlers.append(cb); return true }
+            return false
+        }
+        lock.unlock()
+        for h in handlers { DispatchQueue.global().async(execute: h) }
+    }
+
+    /// processEstop (§7.2).
+    private func processEstop(_ estp: Int) {
+        let wasActive = lock.withLock { estopWasActive }
+        if estp == 0 {
+            if wasActive {
+                writeLine("M30", type: .gcode) // raw recovery
+            }
+        } else {
+            if !wasActive {
+                let wasInitializing = flags.initializing
+                flushJobQueue()
+                port.flushData()
+                lock.lock()
+                flow.clearFlowControlState()
+                lock.unlock()
+                if wasInitializing { machineInit() }
+            }
+            if (estp & 0x2) != 0 { // UNACKED
+                sendLineRaw("{\"estpc\":\"\"}\n")
+                requestSR()
+            }
+        }
+        lock.lock()
+        estopWasActive = (estp != 0)
+        lock.unlock()
+        updateFlags { $0.estop = (estp != 0) }
+    }
+
+    private func processProbe(_ prb: [String: Any]) {
+        let e = J.number(prb, "e").map { Int($0) } ?? 0
+        if let c = J.object(prb, "c") {
+            var p = MachinePosition()
+            p.x = J.number(c, "x") ?? probeTarget.x
+            p.y = J.number(c, "y") ?? probeTarget.y
+            p.z = J.number(c, "z") ?? probeTarget.z
+            if let cb = probeCompletion {
+                probeCompletion = nil
+                if e == 0 { cb(.success(p)) } else { cb(.failure(CoreError.unsupported("probe error \(e)"))) }
+            }
+            updateFlags { $0.idle = true }
+        }
+    }
+
+    // MARK: - Public command surface (§6, §8)
+
+    public func requestSR() {
+        sendInit("sr")
+    }
+
+    public func refreshStatus() {
+        enqueue(templates.refreshStatus.map { ($0, LineType.request) })
+    }
+
+    public func readSettings(completion: (() -> Void)? = nil) {
+        lock.lock()
+        configReadCount = templates.requestSettings.count
+        configReadCompletion = completion
+        lock.unlock()
+        enqueue(templates.requestSettings.map { ($0, LineType.request) })
+    }
+
+    /// Feedhold `!\n` (§5.3 / pause).
+    public func pause() { sendLineRaw("!\n") }
+
+    /// Cycle resume `~\n`.
+    public func resume() { sendLineRaw("~\n") }
+
+    /// PostCancel.nc (§4.5/§6): spindle off + optional retract, after queue flush.
+    public func cancel(retractZ: Bool = true) {
+        flushJobQueue()
+        port.flushData()
+        lock.lock(); flow.clearFlowControlState(); lock.unlock()
+        enqueue(templates.postCancel(retractZ: retractZ).map { ($0, LineType.gcode) })
+    }
+
+    public func flushJobQueue() {
+        lock.lock()
+        queue.removeAll()
+        let wasStreaming = streaming
+        streaming = false
+        let finished = streamFinished
+        streamFinished = nil
+        lock.unlock()
+        if wasStreaming { finished?(.failure(CoreError.estopActive)) }
+    }
+
+    private func sendLineRaw(_ line: String) {
+        port.write(Array(line.utf8))
+        lock.lock()
+        flow.didSend(line, type: .feedholdRaw)
+        lock.unlock()
+        log(line, received: false)
+    }
+
+    /// Set work origin: G10 L2 P<coord> (§6.3).
+    public func setWorkOrigin(coord: Int, x: Double?, y: Double?, z: Double?) {
+        enqueue(templates.setWorkOrigin(coord: coord, x: x, y: y, z: z).map { ($0, LineType.gcode) })
+    }
+
+    /// Set cached tool offset (G55 C, §6.3).
+    public func setToolOffset(_ offset: Double) {
+        enqueue(templates.setCachedToolOffset(offset).map { ($0, LineType.gcode) })
+    }
+
+    /// Spindle (§6.1).
+    public func spindleOn(rpm: Int) {
+        enqueue([("M3 S\(rpm)", .gcode)])
+    }
+    public func spindleOff() {
+        enqueue([("M5", .gcode)])
+    }
+
+    /// Jogging (§6.5): absolute machine-coordinate target.
+    public func jog(axis: String, toTarget target: Double) throws {
+        try guardSafeToMove()
+        enqueue(templates.jog(axis: axis, pos: target).map { ($0, LineType.motion) })
+    }
+
+    public func jogIncremental(axis: String, delta: Double) throws {
+        let m = lock.withLock { status.mpos }
+        let cur: Double
+        switch axis.lowercased() {
+        case "x": cur = m.x
+        case "y": cur = m.y
+        case "z": cur = m.z
+        default: throw CoreError.unsupported("axis \(axis)")
+        }
+        let lims = lock.withLock { limits }
+        let target: Double
+        switch axis.lowercased() {
+        case "x": target = min(max(cur + delta, lims.min.x), lims.max.x)
+        case "y": target = min(max(cur + delta, lims.min.y), lims.max.y)
+        case "z": target = min(max(cur + delta, lims.min.z), lims.max.z)
+        default: throw CoreError.unsupported("axis \(axis)")
+        }
+        try jog(axis: axis.lowercased(), toTarget: target)
+    }
+
+    /// Homing (§6.2): M30 / G28.3 staging / G28.2 seek / S1200 / M00.
+    public func home(completion: (() -> Void)? = nil) {
+        guard isConnected else { completion?(); return }
+        let lims = lock.withLock { limits }
+        var lines: [String] = []
+        lines.append("(homing)")
+        lines.append("M30")
+        lines.append(String(format: "G28.3 X%.3f Y%.3f Z%.3f", lims.max.x + 1, lims.max.y + 1, lims.min.z - 1))
+        lines.append("G28.2 Z0X0Y0")
+        lines.append("S1200")
+        lines.append("M00")
+        // after homing, refresh status to pick up homed flags
+        lines.append(contentsOf: templates.refreshStatus)
+        enqueue(lines.map { classifyGcode($0) })
+        if let completion {
+            onEventOnce("homed", completion)
+        }
+    }
+
+    private var onceHandlers: [(String, () -> Void)] = []
+    private func onEventOnce(_ name: String, _ cb: @escaping () -> Void) {
+        lock.lock(); onceHandlers.append((name, cb)); lock.unlock()
+    }
+
+    /// G38.2 Z-probe (§6.4): start + finish macros.
+    public func probeZ(startZ: Double, distance: Double = -100, speed: Double = 100,
+                       completion: ((Result<Double, Error>) -> Void)? = nil) {
+        guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
+        var lines: [String] = []
+        lines.append(String(format: "G53 G0 Z%.3f", startZ)) // setup rapid to probe height
+        lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
+        let finish = templates.probeCycleFinish(v1ReprobeRetract: machine.type == .avrFTDI ? 2 : nil,
+                                                retract: 2)
+        lines.append(contentsOf: finish)
+        probeCompletion = { result in
+            switch result {
+            case .success(let p): completion?(.success(p.z))
+            case .failure(let e): completion?(.failure(e))
+            }
+        }
+        probeTarget = MachinePosition(x: 0, y: 0, z: startZ + distance)
+        enqueue(lines.map { ($0, Self.classify($0)) })
+    }
+
+    private func guardSafeToMove() throws {
+        let f = lock.withLock { flags }
+        if !f.connected { throw CoreError.machineNotConnected }
+        if f.estop { throw CoreError.estopActive }
+        if f.interlock { throw CoreError.interlockOpen }
+        if !f.homed { throw CoreError.notHomed }
+    }
+
+    private func classifyGcode(_ line: String) -> (String, LineType) {
+        let t = Self.classify(line)
+        return (line, t == .comment ? .comment : t)
+    }
+}
+
+extension NSLock {
+    fileprivate func withLock<T>(_ body: () -> T) -> T {
+        lock(); defer { unlock() }
+        return body()
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Protocol/MachineState.swift
+================================================
+import Foundation
+
+public enum CoreError: Error, CustomStringConvertible {
+    case missingResource(String)
+    case machineNotConnected
+    case notFound
+    case interlockOpen
+    case estopActive
+    case notHomed
+    case unsupported(String)
+    case serial(String)
+
+    public var description: String {
+        switch self {
+        case .missingResource(let r): return "missing resource: \(r)"
+        case .machineNotConnected: return "machine not connected"
+        case .notFound: return "no machine found"
+        case .interlockOpen: return "interlock circuit broken (cover open)"
+        case .estopActive: return "e-stop active"
+        case .notHomed: return "machine not homed"
+        case .unsupported(let s): return "unsupported: \(s)"
+        case .serial(let s): return "serial error: \(s)"
+        }
+    }
+}
+
+/// Combined `stat` values (§3.1 of the protocol spec).
+public enum CombinedState: Int, Sendable {
+    case initializing = 0, ready = 1, alarm = 2, stop = 3, end = 4
+    case run = 5, hold = 6, probe = 7, cycle = 8, homing = 9, jog = 10, shutdown = 11
+    public var isMoving: Bool { self == .run || self == .hold || self == .probe ||
+                                self == .cycle || self == .homing || self == .jog }
+}
+
+/// Machine connection state flags — mirrors `OMachineState` [BIN].
+public struct MachineFlags: Sendable {
+    public var connected = false
+    public var initializing = false
+    public var homed = false
+    public var interlock = false      // true = interlock circuit BROKEN (cover open)
+    public var estop = false
+    public var escRebooting = false
+    public var idle = true
+
+    public init() {}
+
+    public var safeToMove: Bool {
+        connected && !initializing && homed && !interlock && !estop && !escRebooting && !idleIsMoving
+    }
+    private var idleIsMoving: Bool { !idle }
+}
+
+/// Position readout in machine coordinates.
+public struct MachinePosition: Sendable, Equatable {
+    public var x: Double = 0
+    public var y: Double = 0
+    public var z: Double = 0
+
+    public init() {}
+    public init(x: Double, y: Double, z: Double) { self.x = x; self.y = y; self.z = z }
+}
+
+/// Soft limits read from the axis config objects.
+public struct MachineLimits: Sendable {
+    public var min = MachinePosition(x: -110, y: -75, z: -55)
+    public var max = MachinePosition(x: 110, y: 75, z: 35)
+    public init() {}
+}
+
+/// Parsed sr report + safety fields.
+public struct StatusReport: Sendable {
+    public var stat: CombinedState = .initializing
+    public var mpos = MachinePosition()
+    public var pos = MachinePosition()
+    public var feed: Double = 0
+    public var spindleSpeed: Double = 0
+    public var homedFlags: UInt = 0
+    public var raw: [String: Double] = [:]
+    public init() {}
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Protocol/Mustache.swift
+================================================
+import Foundation
+
+/// Minimal Mustache renderer sufficient for the extracted `.nc` templates.
+/// Supports: {{var}}, {{#section}}, {{^inverted}}, {{/section}}.
+/// Sections are boolean (render block when true / false respectively).
+public enum Mustache {
+    public typealias Context = [String: Variant]
+
+    public enum Variant {
+        case bool(Bool)
+        case string(String)
+        case double(Double)
+        case int(Int)
+    }
+
+    public static func render(_ template: String, _ context: Context) -> String {
+        var output = ""
+        renderLines(template.split(separator: "\n", omittingEmptySubsequences: false).map(String.init),
+                    context, &output)
+        return output
+    }
+
+    private static func valueString(_ v: Variant) -> String {
+        switch v {
+        case .bool(let b): return b ? "true" : "false"
+        case .string(let s): return s
+        case .double(let d):
+            // Match the app's practical formatting: up to 3 decimals, no trailing zeros.
+            if d == d.rounded(.towardZero) && abs(d) < 1e15 {
+                return String(Int(d))
+            }
+            return String(format: "%.3f", d).replacingOccurrences(of: #"(\.\d*?)0+$"#,
+                                                                  with: "$1",
+                                                                  options: .regularExpression)
+                       .replacingOccurrences(of: #"\.$"#, with: "")
+        case .int(let i): return String(i)
+        }
+    }
+
+    private static func lookup(_ name: String, _ ctx: Context) -> Variant? { ctx[name] }
+
+    private static func renderLines(_ lines: [String], _ ctx: Context, _ out: inout String) {
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if let m = sectionOpen(line) {
+                let (name, inverted) = m
+                // find matching close
+                var depth = 1
+                var j = i + 1
+                let closeTag = "{{/" + name + "}}"
+                while j < lines.count {
+                    if sectionOpen(lines[j])?.0 == name { depth += 1 }
+                    if lines[j].trimmingCharacters(in: .whitespaces) == closeTag {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                    j += 1
+                }
+                let inner = Array(lines[(i + 1)..<(j < lines.count ? j : lines.count)])
+                let raw = lookup(name, ctx)
+                let truthy: Bool
+                switch raw {
+                case .bool(let b): truthy = b
+                case .none: truthy = false
+                case .some: truthy = true
+                }
+                let render = inverted ? !truthy : truthy
+                if render {
+                    renderLines(inner, ctx, &out)
+                }
+                i = j + 1
+                continue
+            }
+            out += interpolate(line, ctx) + "\n"
+            i += 1
+        }
+    }
+
+    /// Returns (name, inverted) when the whole line is a section-open tag.
+    private static func sectionOpen(_ line: String) -> (String, Bool)? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("{{"), t.hasSuffix("}}") else { return nil }
+        let inner = String(t.dropFirst(2).dropLast(2))
+        if inner.hasPrefix("#") { return (String(inner.dropFirst()), false) }
+        if inner.hasPrefix("^") { return (String(inner.dropFirst()), true) }
+        return nil
+    }
+
+    private static func interpolate(_ line: String, _ ctx: Context) -> String {
+        var result = line
+        while let start = result.range(of: "{{") {
+            guard let end = result.range(of: "}}", range: start.upperBound..<result.endIndex) else { break }
+            let key = String(result[start.upperBound..<end.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            guard !key.hasPrefix("#"), !key.hasPrefix("^"), !key.hasPrefix("/") else {
+                // stray tag; drop it
+                result.replaceSubrange(start.lowerBound..<end.upperBound, with: "")
+                continue
+            }
+            let replacement: String
+            if key.isEmpty { replacement = "" }
+            else if let v = lookup(key, ctx) { replacement = valueString(v) }
+            else { replacement = "" }
+            result.replaceSubrange(start.lowerBound..<end.upperBound, with: replacement)
+        }
+        return result
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Protocol/NCTemplates.swift
+================================================
+import Foundation
+
+/// Loads and renders the extracted `.nc` Mustache templates.
+/// The templates are copied verbatim from the original app bundle
+/// (`:/nc/*.nc`) into the bundle resources — no hardcoded protocol strings.
+public struct NCTemplates {
+    public let templates: [String: String]
+
+    public init(bundle: Bundle? = nil) throws {
+        let bundle = bundle ?? Bundle.module
+        var map: [String: String] = [:]
+        let names = ["Jog", "MachineInit", "PostCancel", "ProbeCycleFinish", "ProbeCycleStart",
+                     "RefreshStatus", "RequestCoordinates", "RequestSettings", "SetCachedBracket",
+                     "SetCachedTool", "SetCachedToolOffset", "SetWorkOrigin"]
+        for name in names {
+            guard let url = bundle.url(forResource: name, withExtension: "nc", subdirectory: "NC")
+                    ?? bundle.url(forResource: name, withExtension: "nc") else {
+                throw CoreError.missingResource(name + ".nc")
+            }
+            map[name] = try String(contentsOf: url, encoding: .utf8)
+        }
+        templates = map
+    }
+
+    public func render(_ name: String, _ vars: Mustache.Context = [:]) -> [String] {
+        guard let raw = templates[name] else { return [] }
+        return Mustache.render(raw, vars)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    // MARK: - Convenience macros (vars mirror the original app)
+
+    /// MachineInit.nc — `g2` true for tinyGType 2 machines only.
+    public func machineInit(g2: Bool) -> [String] {
+        render("MachineInit", ["g2": .bool(g2)])
+    }
+
+    public var refreshStatus: [String] { render("RefreshStatus") }
+
+    public var requestSettings: [String] { render("RequestSettings") }
+
+    public var requestCoordinates: [String] { render("RequestCoordinates") }
+
+    /// Jog.nc — `pos` is an absolute machine-coordinate destination.
+    public func jog(axis: String, pos: Double) -> [String] {
+        render("Jog", ["axis": .string(axis), "pos": .double(pos)])
+    }
+
+    public func setWorkOrigin(coord: Int, x: Double?, y: Double?, z: Double?) -> [String] {
+        render("SetWorkOrigin", [
+            "coord": .int(coord),
+            "x": x.map { .double($0) } ?? .string(""),
+            "y": y.map { .double($0) } ?? .string(""),
+            "z": z.map { .double($0) } ?? .string("")
+        ])
+    }
+
+    /// ProbeCycleStart.nc — relative G38.2 probe.
+    public func probeCycleStart(axis: String, pos: Double, speed: Double) -> [String] {
+        render("ProbeCycleStart", [
+            "axis": .string(axis), "pos": .double(pos), "speed": .double(speed)
+        ])
+    }
+
+    /// ProbeCycleFinish.nc — optional V1 re-probe + retract.
+    public func probeCycleFinish(v1ReprobeRetract: Double? = nil, retract: Double? = nil, axis: String = "z") -> [String] {
+        var vars: Mustache.Context = ["axis": .string(axis)]
+        if let r = v1ReprobeRetract {
+            vars["v1ReprobeRetract"] = .double(r)
+            vars["pos"] = .double(0)
+        }
+        if let r = retract { vars["retract"] = .double(r) }
+        return render("ProbeCycleFinish", vars)
+    }
+
+    public func postCancel(retractZ: Bool) -> [String] {
+        render("PostCancel", ["retractZ": .bool(retractZ)])
+    }
+
+    public func setCachedToolOffset(_ offset: Double) -> [String] {
+        render("SetCachedToolOffset", ["toolOffset": .double(offset)])
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/ToolLibrary.swift
+================================================
+import Foundation
+
+/// Tool library / laminate models matching the embedded JSON files
+/// (`default-tools.json`, `default-laminates.json`).
+public struct MillingParams: Sendable, Codable {
+    public var millVersion: String
+    public var xy_feed_rate: Double
+    public var z_feed_rate: Double
+    public var spindle_speed: Double
+    public var stepover: Double
+    public var pass_depth: Double
+}
+
+public struct ToolProfilePoint: Sendable, Codable {
+    public var diameter: Double
+    public var length: Double
+    public var taper: Double
+    public var tip: Double
+}
+
+public struct ToolDef: Sendable, Codable {
+    public var uuid: String
+    public var name: String
+    public var flutes: String
+    public var group: String
+    public var conductive: String?
+    public var profile: [[Double]]?
+    public var params: [MillingParams]
+
+    public var flutesInt: Int { Int(flutes) ?? 2 }
+    public func params(forMill version: String) -> MillingParams? {
+        params.first { $0.millVersion == version }
+    }
+}
+
+public struct LaminateLayer: Sendable, Codable {
+    public var material: String
+    public var fixed: Double?
+    public var float: Double?
+}
+
+public struct LaminateSize: Sendable, Codable {
+    public var name: String
+    public var width: Double
+    public var height: Double
+    public var depth: Double
+}
+
+public struct LaminateDef: Sendable, Codable {
+    public var uuid: String
+    public var name: String
+    public var group: String
+    public var layers: [LaminateLayer]
+    public var sizes: [LaminateSize]
+}
+
+public struct ToolLibrary {
+    public let tools: [ToolDef]
+    public let laminates: [LaminateDef]
+
+    public init(bundle: Bundle? = nil) throws {
+        let b = bundle ?? Bundle.module
+        guard let toolsURL = b.url(forResource: "default-tools", withExtension: "json", subdirectory: "Settings")
+                ?? b.url(forResource: "default-tools", withExtension: "json"),
+              let lamURL = b.url(forResource: "default-laminates", withExtension: "json", subdirectory: "Settings")
+                ?? b.url(forResource: "default-laminates", withExtension: "json") else {
+            throw CoreError.missingResource("settings JSON")
+        }
+        tools = try JSONDecoder().decode([ToolDef].self, from: Data(contentsOf: toolsURL))
+        laminates = try JSONDecoder().decode([LaminateDef].self, from: Data(contentsOf: lamURL))
+    }
+}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/Jog.nc
+================================================
+{"jog{{axis}}":{{pos}}}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/MachineInit.nc
+================================================
+{{#g2}}
+({"sr":{"mpox":t,"mpoy":t,"mpoz":t,"ofsx":t,"ofsy":t,"ofsz":t,"g55x":t,"g55y":t,"g55z":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t,"ilck":t,"estp":t,"spc":t}})
+("mpox","mpoy","mpoz","ofsx","ofsy","ofsz","g55x","g55y","g55z","unit","stat","coor","momo","dist","home","mots","plan","line","path","frmo","prbe","safe","estp","spc","hold","macs","cycs","sps")
+{"sr":{"mpox":t,"mpoy":t,"mpoz":t,"posx":t,"posy":t,"posz":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t,"safe":t,"estp":t,"spc":t,"hold":t,"macs":t,"cycs":t,"sps":t,"feed":t}}
+(junction acceleration can be much higher than default of 100,000)
+{"sys":{"ja":1000000}}
+{"ss":null}
+{{/g2}}
+{{^g2}}
+{"sr":{"mpox":t,"mpoy":t,"mpoz":t,"ofsx":t,"ofsy":t,"ofsz":t,"g55x":t,"g55y":t,"g55z":t,"unit":t,"stat":t,"coor":t,"momo":t,"dist":t,"home":t,"hold":t,"macs":t,"cycs":t,"mots":t,"plan":t,"line":t,"path":t,"frmo":t,"prbe":t}}
+{{/g2}}
+{"mt":600}
+{"sys":null}
+{"x":null}
+{"y":null}
+{"z":null}
+{"a":null}
+{"4":null}
+{"3":null}
+{"2":null}
+{"1":null}
+{"p1":null}
+{"g55":null}
+{"g56":null}
+{"g57":null}
+{"g58":null}
+{"g59":null}
+{"udd":null}
+{"uda":null}
+{"udb":null}
+{"udc":null}
+{"hom":null}
+{"sr":null}
+{{#g2}}
+{"fxa":null}
+{{/g2}}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/PostCancel.nc
+================================================
+M5
+{{#retractZ}}
+G53 G0 Z0
+{{/retractZ}}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/ProbeCycleFinish.nc
+================================================
+{{#v1ReprobeRetract}}
+G91 G0 {{axis}}{{v1ReprobeRetract}}
+G38.2 {{axis}}{{pos}} F20
+{{/v1ReprobeRetract}}
+{{#retract}}
+G91 G0 {{axis}}{{retract}}
+{{/retract}}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/ProbeCycleStart.nc
+================================================
+G91
+G38.2 {{axis}}{{pos}} F{{speed}}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/RefreshStatus.nc
+================================================
+{"rx":""}
+{"sr":""}
+{"qr":""}
+{"hom":""}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/RequestCoordinates.nc
+================================================
+{"g55":null}
+{"g56":null}
+{"g57":null}
+{"g58":null}
+{"g59":null}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/RequestSettings.nc
+================================================
+{"x":null}
+{"y":null}
+{"z":null}
+{"a":null}
+{"b":null}
+{"c":null}
+
+{"1":null}
+{"2":null}
+{"3":null}
+{"4":null}
+
+{"sys":null}
+
+{"g54":null}
+{"g55":null}
+{"g56":null}
+{"g57":null}
+{"g58":null}
+{"g59":null}
+{"g92":null}
+{"g28":null}
+{"g30":null}
+
+{"uda":null}
+{"udb":null}
+{"udc":null}
+{"udd":null}
+
+{"jid":null}
+{"p1":null}
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/SetCachedBracket.nc
+================================================
+{"g57": {"x": {{bottomLeftX}}, "y": {{bottomLeftY}}, "z": {{topLeftX}}, "a": {{topLeftY}}}}
+{"g58": {"x": {{bottomRightX}}, "y": {{bottomRightY}}, "z": {{topRightX}}, "a": {{topRightY}}}}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/SetCachedTool.nc
+================================================
+{"uda":{"0":"0x{{uuid0}}", "1":"0x{{uuid1}}", "2":"0x{{uuid2}}", "3":"0x{{uuid3}}"} }
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/SetCachedToolOffset.nc
+================================================
+{"g55":{"c":{{toolOffset}} } }
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/NC/SetWorkOrigin.nc
+================================================
+G10 L2 P{{coord}} X{{x}} Y{{y}} Z{{z}}
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/Settings/default-laminates.json
+================================================
+[
+  {
+    "uuid": "211D8AAC-F38A-48CA-B692-7004D3222719",
+    "name": "Single-Sided FR-1",
+    "group": "Circuit Board",
+    "layers": [
+      {
+        "material": "copper",
+        "fixed": 0.1
+      },
+      {
+        "material": "phenolic",
+        "float": 1.44
+      }
+    ],
+    "sizes": [
+      {
+        "name": "Standard",
+        "width": 127,
+        "height": 101.6,
+        "depth": 1.54
+      }
+    ]
+  },
+  {
+    "uuid": "8D174BD6-C35D-4CCA-9A16-32EE5E9C251D",
+    "name": "Double-Sided FR-1",
+    "group": "Circuit Board",
+    "layers": [
+      {
+        "material": "copper",
+        "fixed": 0.1
+      },
+      {
+        "material": "phenolic",
+        "float": 1.44
+      },
+      {
+        "material": "copper",
+        "fixed": 0.1
+      }
+    ],
+    "sizes": [
+      {
+        "name": "Standard",
+        "width": 127,
+        "height": 101.6,
+        "depth": 1.64
+      }
+    ]
+  }
+]
+
+
+
+================================================
+FILE: Sources/OthermillCore/Resources/Settings/default-tools.json
+================================================
+[{
+        "uuid": "B125EF6E-BF97-4B22-8A40-5A58543E1631",
+        "name": "Metal Engraving Bit (80°)",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 38.1, 0, 0],
+            [3.175, 14.3, 0, -1],
+            [3.175, 1.89, 0, 1],
+            [0.127, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+
+    {
+        "uuid": "568EF505-A065-47EC-A5B8-67749709FA49",
+        "name": "PCB Engraving Bit 0.005\"",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [3.175, 5.688, 0, 1],
+            [0.127, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+    {
+        "uuid": "28D612E8-933B-4376-B0B0-7632D992D340",
+        "name": "PCB Engraving Bit 0.003\"",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [3.175, 5.688, 0, 1],
+            [0.0762, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+
+    {
+        "uuid": "706639E2-1ED3-48BE-A210-64EA9B6CCC90",
+        "name": "1/4in Flat End Mill",
+        "flutes": "3",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [6.35, 38.5, 0, 0],
+            [6.35, 12.5, 0, -1],
+            [6.35, 9.0, 0, 1],
+            [6.35, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "B5D88C4F-4FA2-4D0A-B6C2-1485F3CAB73B",
+        "name": "1/8in Flat End Mill",
+        "flutes": "4",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 38.57, 0, 0],
+            [3.175, 16.0, 0, -1],
+            [3.175, 13.0, 0, 1],
+            [3.175, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1650,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.5
+        }]
+    },
+
+    {
+        "uuid": "3FE64A6F-BFBC-4E48-8D48-9D7195783FDC",
+        "name": "1/16in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [1.5875, 5.09, 0, 1],
+            [1.5875, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1650,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 1.0
+        }]
+    },
+
+    {
+        "uuid": "FFC3953B-A29D-4C22-8263-975B2722ADBC",
+        "name": "1/32in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.79375, 1.5875, 0, 1],
+            [0.79375, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1100,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.8
+        }]
+    },
+
+    {
+        "uuid": "3381ABD5-760A-4AB8-A220-755161C1B770",
+        "name": "1/64in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.396875, 0.79375, 0, 1],
+            [0.396875, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 381,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.05
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 688,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.4
+        }]
+    },
+
+    {
+        "uuid": "2C4EDDEC-5D07-40F2-B11C-B21DCCC24887",
+        "name": "1/100in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.2537, 0.508, 0, 1],
+            [0.2537, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 203,
+            "z_feed_rate": 127,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.05
+        }]
+    },
+
+    {
+        "uuid": "B15DB900-5F2D-4EFA-8B15-6D4960BC70A2",
+        "name": "1/8in Ball Mill",
+        "flutes": "2",
+        "group": "Ballmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 16.0, 0, -1],
+            [3.175, 13.0, 0, 1],
+            [3.175, 1.5875, -0.4142, 1],
+            [0, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "2D7982C6-3F93-494A-A58D-1C38BA86F845",
+        "name": "1/16in Ball Mill",
+        "flutes": "2",
+        "group": "Ballmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [1.5875, 4.8, 0, 1],
+            [1.5875, 0.79375, -0.4142, 1],
+            [0, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "4F159146-0028-4E45-A0F8-0C2C34ED2C48",
+        "name": "1/8in Diameter Probe",
+        "flutes": "0",
+        "group": "Probe",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 0.6, 0, 0],
+            [2.270, 0, 0, 0],
+            [2.270, 0, 0, 1]
+        ]
+    }
+]
+
+
+================================================
+FILE: Sources/OthermillCore/Serial/PosixSerialPort.swift
+================================================
+import Foundation
+
+#if canImport(Darwin)
+import Darwin
+
+/// Raw POSIX serial port: 115200 8N1, no flow control, DTR+RTS asserted,
+/// 3 open attempts with 50 ms sleeps (protocol spec §2).
+public final class PosixSerialPort: @unchecked Sendable {
+    public private(set) var path: String
+    private var fd: Int32 = -1
+    private let queue = DispatchQueue(label: "othermill.serial.read")
+    private var readSource: DispatchSourceRead?
+    private var buffer = Data()
+    private let bufferSize = 4096
+    public var onLine: ((String) -> Void)?
+    public var onError: ((String) -> Void)?
+    private let stateLock = NSLock()
+
+    public init(path: String) { self.path = path }
+
+    public var isOpen: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return fd >= 0
+    }
+
+    /// Opens with up to 3 attempts, 50 ms apart. Asserts DTR/RTS.
+    public func open() -> Bool {
+        for attempt in 0..<3 {
+            if openOnce() { return true }
+            if attempt < 2 { usleep(50_000) }
+        }
+        return false
+    }
+
+    private func openOnce() -> Bool {
+        let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard f >= 0 else { return false }
+        var tio = termios()
+        guard tcgetattr(f, &tio) == 0 else { Darwin.close(f); return false }
+
+        // 115200 8N1, raw mode
+        cfmakeraw(&tio)
+        var speed = speed_t(B115200)
+        cfsetispeed(&tio, speed)
+        cfsetospeed(&tio, speed)
+        tio.c_cflag &= ~tcflag_t(CSTOPB)       // 1 stop bit
+        tio.c_cflag &= ~tcflag_t(PARENB)       // no parity
+        tio.c_cflag &= ~tcflag_t(CSIZE)
+        tio.c_cflag |= tcflag_t(CS8)           // 8 data bits
+        tio.c_cflag &= ~tcflag_t(CRTSCTS)      // no hardware flow control
+        tio.c_cflag |= tcflag_t(CLOCAL | CREAD)
+        tio.c_lflag &= ~tcflag_t(ICANON | ECHO | ECHOE | ISIG)
+        tio.c_iflag &= ~tcflag_t(IXON | IXOFF | IXANY) // no software flow control
+        tio.c_iflag &= ~tcflag_t(INLCR | ICRNL)        // keep \n / \r as-is
+        tio.c_oflag &= ~tcflag_t(OPOST)
+        // VMIN=0, VTIME=0 (c_cc is a tuple in Swift — patch via pointer)
+        withUnsafeMutableBytes(of: &tio.c_cc) { ccPtr in
+            let p = ccPtr.baseAddress!.assumingMemoryBound(to: cc_t.self)
+            p[Int(VMIN)] = 0
+            p[Int(VTIME)] = 0
+        }
+        guard tcsetattr(f, TCSANOW, &tio) == 0 else { Darwin.close(f); return false }
+
+        // Assert DTR + RTS (the original app calls setDTR/setRTS after open)
+        var bits: Int32 = 0
+        if ioctl(f, TIOCMGET, &bits) == 0 {
+            bits |= TIOCM_DTR | TIOCM_RTS
+            _ = ioctl(f, TIOCMSET, &bits)
+        }
+
+        // Drain any garbage, then arm the read source
+        tcflush(f, TCIFLUSH)
+        stateLock.lock()
+        fd = f
+        buffer.removeAll(keepingCapacity: true)
+        stateLock.unlock()
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: f, queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.pump()
+        }
+        src.setCancelHandler { [f] in
+            Darwin.close(f)
+        }
+        src.resume()
+        readSource = src
+        return true
+    }
+
+    private func pump() {
+        stateLock.lock()
+        let f = fd
+        stateLock.unlock()
+        guard f >= 0 else { return }
+        var chunk = [UInt8](repeating: 0, count: bufferSize)
+        let n = read(f, &chunk, bufferSize)
+        guard n > 0 else {
+            if n < 0 && errno != EAGAIN { onError?("read error: \(errno)") }
+            return
+        }
+        stateLock.lock()
+        buffer.append(contentsOf: chunk[0..<n])
+        // split lines on \n and \r (firmware treats both as terminators)
+        var lines: [String] = []
+        while let idx = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let lineData = buffer.subdata(in: buffer.startIndex..<idx)
+            buffer.removeSubrange(buffer.startIndex...idx)
+            if let s = String(data: lineData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespaces), !s.isEmpty {
+                lines.append(s)
+            }
+        }
+        stateLock.unlock()
+        for l in lines { onLine?(l) }
+    }
+
+    @discardableResult
+    public func write(_ bytes: [UInt8]) -> Bool {
+        stateLock.lock()
+        let f = fd
+        stateLock.unlock()
+        guard f >= 0 else { return false }
+        var remaining = bytes[...]
+        while !remaining.isEmpty {
+            let n = remaining.withContiguousStorageIfAvailable { ptr -> Int in
+                Darwin.write(f, ptr.baseAddress, ptr.count)
+            } ?? -1
+            if n <= 0 {
+                if errno == EAGAIN { usleep(5_000); continue }
+                return false
+            }
+            remaining = remaining.dropFirst(n)
+        }
+        return true
+    }
+
+    /// Drain TX (tcdrain) — used after feedhold/flush markers.
+    public func drain() {
+        stateLock.lock()
+        let f = fd
+        stateLock.unlock()
+        guard f >= 0 else { return }
+        _ = Darwin.tcdrain(f)
+    }
+
+    /// Flush RX+TX (used on estop: OUSBConnection::flushData).
+    public func flushData() {
+        stateLock.lock()
+        let f = fd
+        buffer.removeAll(keepingCapacity: true)
+        stateLock.unlock()
+        guard f >= 0 else { return }
+        tcflush(f, TCIOFLUSH)
+    }
+
+    /// 1200-baud touch → SAM-BA reboot. Not used by v1 (flashing excluded)
+    /// but implemented for completeness/diagnostics.
+    public func rebootToBootloader() {
+        stateLock.lock()
+        let f = fd
+        stateLock.unlock()
+        guard f >= 0 else { return }
+        var tio = termios()
+        guard tcgetattr(f, &tio) == 0 else { return }
+        var speed = speed_t(B1200)
+        cfsetispeed(&tio, speed)
+        cfsetospeed(&tio, speed)
+        tcsetattr(f, TCSANOW, &tio)
+        close()
+    }
+
+    public func close() {
+        stateLock.lock()
+        let src = readSource
+        readSource = nil
+        fd = -1
+        stateLock.unlock()
+        src?.cancel()
+    }
+
+    deinit { close() }
+}
+#endif
+
+
+
+================================================
+FILE: Tests/OthermillCoreTests/main.swift
+================================================
+import Foundation
+import OthermillCore
+
+// Minimal test harness (no XCTest in Command Line Tools toolchains).
+
+var failures = 0
+var checks = 0
+
+func check(_ cond: Bool, _ name: String) {
+    checks += 1
+    if cond {
+        print("  ✓ \(name)")
+    } else {
+        failures += 1
+        print("  ✗ \(name)")
+    }
+}
+
+func checkEqual<T: Equatable>(_ a: T, _ b: T, _ name: String) {
+    checks += 1
+    if a == b {
+        print("  ✓ \(name)")
+    } else {
+        failures += 1
+        print("  ✗ \(name)  (got \(a), want \(b))")
+    }
+}
+
+print("== Mustache templates ==")
+do {
+    let t = try NCTemplates()
+
+    let initG2 = t.machineInit(g2: true)
+    check(initG2.contains { $0.contains(#"{"sys":{"ja":1000000}}"#) }, "g2 init contains ja=1000000")
+    check(initG2.contains { $0.contains(#"{"ss":null}"#) }, "g2 init reads ss")
+    check(initG2.contains { $0.contains(#"{"fxa":null}"#) }, "g2 init reads fxa")
+    check(initG2.contains { $0.contains("estp") && $0.contains("spc") }, "g2 sr profile has safety fields")
+    check(!initG2.contains { $0.contains("{{") }, "g2 init fully rendered")
+
+    let initNonG2 = t.machineInit(g2: false)
+    check(!initNonG2.contains { $0.contains("ja") }, "non-g2 init skips ja")
+    check(!initNonG2.contains { $0.contains("fxa") }, "non-g2 init skips fxa")
+    check(initNonG2.contains { $0.contains(#"{"sr":null}"#) }, "non-g2 init ends with sr:null")
+
+    checkEqual(t.jog(axis: "x", pos: 12.5), [#"{"jogx":12.5}"#], "jog template")
+
+    checkEqual(t.probeCycleStart(axis: "z", pos: -100, speed: 100),
+               ["G91", "G38.2 z-100 F100"], "probe start template")
+    checkEqual(t.probeCycleFinish(v1ReprobeRetract: 2, retract: 2),
+               ["G91 G0 z2", "G38.2 z0 F20", "G91 G0 z2"], "probe finish (V1 re-probe)")
+    checkEqual(t.probeCycleFinish(retract: 3), ["G91 G0 z3"], "probe finish (plain retract)")
+
+    checkEqual(t.postCancel(retractZ: true), ["M5", "G53 G0 Z0"], "post cancel (retract)")
+    checkEqual(t.postCancel(retractZ: false), ["M5"], "post cancel (no retract)")
+
+    checkEqual(t.setWorkOrigin(coord: 4, x: 1.5, y: 2, z: 3.25),
+               ["G10 L2 P4 X1.5 Y2 Z3.25"], "set work origin")
+
+    checkEqual(t.refreshStatus,
+               [#"{"rx":""}"#, #"{"sr":""}"#, #"{"qr":""}"#, #"{"hom":""}"#], "refresh status macro")
+
+    checkEqual(t.setCachedToolOffset(5.75), [#"{"g55":{"c":5.75 } }"#], "cached tool offset")
+} catch {
+    print("  ✗ templates failed to load: \(error)")
+    failures += 1
+}
+
+print("== Flow control ==")
+do {
+    var fc = FlowController(arch: .arm)
+    checkEqual(fc.canSend("G1 X1 Y1", type: .motion), 0, "ARM: first motion admitted")
+    fc.didSend("G1 X1 Y1", type: .motion)
+    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), -7, "ARM: motion blocked while credits not full")
+    checkEqual(fc.canSend("M3 S10000", type: .gcode), 0, "ARM: gcode flows (credits >= 5)")
+    _ = fc.processFooter(protocolVersion: 1, status: 0, processedLength: "G1 X1 Y1\n".utf8.count + 1)
+    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), 0, "ARM: credit restored by footer")
+
+    var fc2 = FlowController(arch: .arm)
+    fc2.didSend(String(repeating: "x", count: 1200), type: .gcode)
+    checkEqual(fc2.canSend("G1 X1", type: .gcode), -1, "ARM: pending-byte cap enforced")
+
+    var fc3 = FlowController(arch: .avr)
+    checkEqual(fc3.canSend(String(repeating: "a", count: 100), type: .gcode), -2,
+               "AVR: blocked while window empty")
+    _ = fc3.processFooter(protocolVersion: 1, status: 0, processedLength: 250)
+    checkEqual(fc3.canSend(String(repeating: "a", count: 100), type: .gcode), 0,
+               "AVR: admitted after window refill")
+    // window = 250 (< 255): reserve check active → 203 would leave 47 < 52
+    checkEqual(fc3.canSend(String(repeating: "a", count: 203), type: .gcode), -2,
+               "AVR: 52-char reserve enforced")
+    checkEqual(fc3.canSend(String(repeating: "a", count: 198), type: .gcode), 0,
+               "AVR: window-52 exactly admitted")
+    // once the window saturates at 255 the check no longer applies
+    _ = fc3.processFooter(protocolVersion: 1, status: 0, processedLength: 101)
+    checkEqual(fc3.canSend(String(repeating: "a", count: 204), type: .gcode), 0,
+               "AVR: saturated window unrestricted")
+
+    var fc4 = FlowController(arch: .arm)
+    fc4.didSend("x", type: .gcode)
+    checkEqual(fc4.canSend("!\n", type: .feedholdRaw), 0, "feedhold always admitted")
+
+    var fc5 = FlowController(arch: .arm)
+    fc5.didSend("%", type: .gcode)
+    check(fc5.killFlag, "% line arms kill flag")
+    checkEqual(fc5.canSend("G1 X1", type: .gcode), -1, "kill flag blocks sends")
+
+    var fc6 = FlowController(arch: .arm)
+    let srLine = "{\"sr\":\"\"}\n"
+    checkEqual(fc6.canSend(srLine, type: .request), 0, "request admitted")
+    fc6.didSend(srLine, type: .request)
+    check(fc6.awaitingInitResponse, "request sets init-wait")
+    checkEqual(fc6.canSend("G1 X1 Y1", type: .motion), -1, "motion blocked during init-wait")
+    _ = fc6.processFooter(protocolVersion: 1, status: 0, processedLength: srLine.utf8.count + 1)
+    check(!fc6.awaitingInitResponse, "footer clears init-wait")
+}
+
+print("== Line classification ==")
+checkEqual(MachineController.classify("G1 X10 Y10 F100"), .motion, "G1 = motion")
+checkEqual(MachineController.classify("G0 Z5"), .motion, "G0 = motion")
+checkEqual(MachineController.classify("M3 S10000"), .gcode, "M3 = gcode")
+checkEqual(MachineController.classify("(comment)"), .comment, "paren = comment")
+checkEqual(MachineController.classify(""), .comment, "empty = comment")
+
+print("== VID/PID table ==")
+checkEqual(MachineDiscovery.tinyGType(vid: 0x1D50, pid: 0x606D, registryPath: ""), .armOpenMoko,
+           "1D50:606D = ARM composite")
+checkEqual(MachineDiscovery.tinyGType(vid: 0x0403, pid: 0x6015,
+                                      registryPath: "IOService:/x/FT230X/y"), .avrFTDI,
+           "FTDI + FT230X path = AVR")
+check(MachineDiscovery.tinyGType(vid: 0x0403, pid: 0x6015, registryPath: "nope") == nil,
+      "FTDI without FT230X path rejected")
+checkEqual(MachineDiscovery.tinyGType(vid: 0x03EB, pid: 0x6124, registryPath: ""), .armAtmel,
+           "03EB:6124 = Atmel ARM")
+check(MachineDiscovery.tinyGType(vid: 0x2341, pid: 0x0043, registryPath: "") == nil,
+      "unmatched VID/PID rejected")
+
+print("== MachineFlags ==")
+do {
+    var f = MachineFlags()
+    f.connected = true; f.homed = true; f.idle = true
+    check(f.safeToMove, "safe when connected+homed+idle")
+    f.interlock = true
+    check(!f.safeToMove, "unsafe when interlock open")
+    checkEqual(CombinedState(rawValue: 10), .jog, "stat 10 = jog")
+    check(CombinedState.hold.isMoving, "hold counts as moving")
+}
+
+print("")
+if failures == 0 {
+    print("ALL \(checks) CHECKS PASSED")
+    exit(0)
+} else {
+    print("\(failures)/\(checks) CHECKS FAILED")
+    exit(1)
+}
+
+
