@@ -12,6 +12,7 @@ import OthermillCore
 /// cutter cone (mpos) lines up with the toolpath.
 struct ToolpathPreviewView: NSViewRepresentable {
     var segments: [ToolpathSegment]
+    var programID: UUID?
     var bounds: (min: SIMD3<Double>, max: SIMD3<Double>)?
     var limits: MachineLimits
     var workOrigin: SIMD3<Double>
@@ -37,7 +38,7 @@ struct ToolpathPreviewView: NSViewRepresentable {
     func updateNSView(_ view: SCNView, context: Context) {
         let limitsKey = "\(limits.min.x),\(limits.min.y),\(limits.min.z),\(limits.max.x),\(limits.max.y),\(limits.max.z)"
         let originKey = String(format: "%.3f,%.3f,%.3f", workOrigin.x, workOrigin.y, workOrigin.z)
-        let sceneKey = "\(segments.count)|\(limitsKey)|\(originKey)"
+        let sceneKey = "\(programID?.uuidString ?? "none")|\(segments.count)|\(limitsKey)|\(originKey)"
         if context.coordinator.lastSceneKey != sceneKey {
             context.coordinator.lastSceneKey = sceneKey
             rebuildScene(into: view, coordinator: context.coordinator)

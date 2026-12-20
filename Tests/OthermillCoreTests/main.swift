@@ -189,12 +189,17 @@ do {
 
 print("== Trap-safe number handling ==")
 do {
-    // malformed numbers must not crash or inject 0s
-    let p = GCodeParser.parse("G1 X1.2.3 Y5\n")
-    checkEqual(p.streamableLines.count, 1, "malformed number line still streams (firmware judges)")
-    let words = GCodeParser.tokenize("X1.2.3 Y5")
-    check(!words.contains { $0.0 == "X" }, "malformed X word dropped by tokenizer")
-    check(words.contains { $0.0 == "Y" && $0.1 == 5 }, "valid Y word kept")
+    // strtod-prefix tricks (G53-0 / X500-0 / X1.2.3) are rejected WHOLE — the
+    // C firmware parser would execute the prefix (review P0-5.1)
+    let p = GCodeParser.parse("G1 X10 Y10\nG53-0 X5\nX500-0\n")
+    checkEqual(p.rejected.count, 2, "strtod-prefix lines rejected whole")
+    checkEqual(p.streamableLines, ["G1 X10 Y10"], "clean lines re-serialized canonically")
+    check(GCodeParser.tokenize("X1.2.3 Y5").isEmpty, "malformed token → no words")
+    check(GCodeParser.tokenize("Y5").contains { $0.0 == "Y" && $0.1 == 5 }, "valid word kept")
+    // fractional coordinates MUST pass (review P1-1 — real CAM files)
+    let frac = GCodeParser.parse("G1 X12.345 Y-6.789 Z-0.050 F350.5")
+    checkEqual(frac.streamableLines.count, 1, "fractional CAM line accepted")
+    checkEqual(frac.segments.count, 1, "fractional move parsed")
 }
 
 print("== VID/PID table ==")

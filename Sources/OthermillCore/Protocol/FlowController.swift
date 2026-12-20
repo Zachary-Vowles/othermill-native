@@ -62,12 +62,22 @@ public struct FlowController: Sendable {
         charWindow = max(0, min(Self.charWindowMax, free))
     }
 
+    /// True when `payload` is a single-character real-time code (`!`, `~`, `%`)
+    /// that the firmware consumes inline without a line buffer.
+    static func isRealtimeChar(_ payload: String) -> Bool {
+        let t = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count <= 1 && (t == "!" || t == "~" || t == "%")
+    }
+
     /// Admission check. `line` is the payload WITHOUT the trailing newline;
     /// the newline the writer appends is accounted internally (+1 byte),
     /// matching `f[2] = linelen + 1` on the machine side.
     public mutating func canSend(_ line: String, type: LineType) -> Int {
         if killFlag { return -1 }
         let wireLen = line.utf8.count + 1
+        // ARM: exact byte-boundary test — a line is admitted only if it fits
+        // entirely inside the unparsed window (review P0-8.1)
+        let armBufferFull = pendingBytes > 0 && pendingBytes + wireLen > Self.pendingBytesMax
         switch type {
         case .feedholdRaw:
             return 0
@@ -81,7 +91,7 @@ public struct FlowController: Sendable {
                 if wireLen <= 200, charWindow - wireLen < Self.charWindowReserve { return -2 }
             } else {
                 if lineCredits < Self.motionCreditFloor { return -7 }
-                if pendingBytes >= Self.pendingBytesMax { return -1 }
+                if armBufferFull { return -1 }
             }
             return 0
         case .gcode:
@@ -93,13 +103,13 @@ public struct FlowController: Sendable {
                 return 0
             }
             if lineCredits < 5 { return -3 }
-            if pendingBytes >= Self.pendingBytesMax { return -1 }
+            if armBufferFull { return -1 }
             return 0
         case .request:
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
             if arch == .avr {
                 if charWindow < wireLen { return -2 }
-            } else if pendingBytes >= Self.pendingBytesMax {
+            } else if armBufferFull {
                 return -1
             }
             return 0
@@ -109,18 +119,26 @@ public struct FlowController: Sendable {
     /// Called when `line` (the exact string passed to canSend) is written.
     /// `wirePayload` is what actually went out the port (line + terminator).
     public mutating func didSend(line: String, wirePayload: String, type: LineType) {
+        // Realtime chars (`!`, `~`, `%`) never arm the kill-flag and never
+        // touch line accounting — the firmware consumes them inline
+        // (review P0-2: `stopJogNow`'s `%` must not deadlock the controller).
+        if type == .feedholdRaw && Self.isRealtimeChar(wirePayload) {
+            return
+        }
         if wirePayload.contains("%") {
             clearFlowControlState()
             killFlag = true
             return
         }
         awaitingInitResponse = (type == .request)
-        guard type != .feedholdRaw else { return }
         let wireLen = wirePayload.utf8.count
-        pendingBytes += wireLen
+        // AVR: every byte sent (raw M5/M30/{"qf"} included) consumes window
+        // (review P0-8.3); ARM: only buffered line-mode traffic counts.
         if arch == .avr {
             charWindow = max(0, charWindow - wireLen)
         }
+        guard type != .feedholdRaw else { return }
+        pendingBytes += wireLen
         if type == .motion { lineCredits = max(0, lineCredits - 1) }
     }
 
@@ -128,11 +146,13 @@ public struct FlowController: Sendable {
     /// the line. Refills the AVR window and ARM pendingBytes; planner credits
     /// are NOT touched here (they come from `{"qr":N}`).
     public mutating func processFooter(protocolVersion: Int, status: Int, processedLength: Int) -> Int {
-        if processedLength > 0 {
+        // clamp: a fuzzed f[2] must never trap checked arithmetic (review P0-6)
+        let credit = min(max(0, processedLength), Self.charWindowMax)
+        if credit > 0 {
             if arch == .avr {
-                charWindow = min(Self.charWindowMax, charWindow + processedLength)
+                charWindow = min(Self.charWindowMax, charWindow + credit)
             }
-            pendingBytes = max(0, pendingBytes - processedLength)
+            pendingBytes = max(0, pendingBytes - credit)
         }
         awaitingInitResponse = false
         return status

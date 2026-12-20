@@ -74,16 +74,21 @@ func connectAndWaitInit(_ c: MachineController, timeout: Double = 15) -> Bool {
     return done.wait(timeout: .now() + timeout) == .success
 }
 
+/// Retained for process lifetime — a local DispatchSourceSignal is
+/// deallocated by ARC, leaving SIGINT permanently ignored (review P0-3).
+var activeSignalSource: DispatchSourceSignal?
+
 /// Safe-halt on Ctrl-C for any motion/spindle subcommand.
 func installSignalHalt(_ c: MachineController) {
+    signal(SIGINT, SIG_IGN)   // BEFORE resume
     let src = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
     src.setEventHandler {
         c.cancel(retractZ: false)
         c.disconnect()
         exit(130)
     }
+    activeSignalSource = src
     src.resume()
-    signal(SIGINT, SIG_IGN)
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -211,11 +216,12 @@ case "spindle":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
     let what = args.count > 1 ? args[1] : "off"
-    if let rpm = Int(what), rpm <= 0 || rpm > 100000 {
-        print("rpm must be 1…100000"); exit(1)
+    if let rpm = Int(what), rpm <= 0 {
+        print("rpm must be positive"); exit(1)
     }
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
+        installSignalHalt(c)
         if let rpm = Int(what) {
             print("spindle on @ \(rpm) rpm")
             do { try c.spindleOn(rpm: rpm) } catch {
@@ -239,13 +245,13 @@ case "spindle":
 case "send":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
     guard let line = arg("--line") else { print("need --line"); exit(1) }
     if line.contains("{") || line.contains("}") {
         print("send is for single G-code lines — JSON control is blocked"); exit(1)
     }
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
+        installSignalHalt(c)
         c.runProgram([line]) { result in
             print("send result: \(result)")
             Thread.sleep(forTimeInterval: 1.0)

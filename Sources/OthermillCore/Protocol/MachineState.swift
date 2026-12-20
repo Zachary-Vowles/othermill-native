@@ -35,19 +35,21 @@ public enum CombinedState: Int, Sendable {
 }
 
 /// Machine connection state flags — mirrors `OMachineState` [BIN].
-public struct MachineFlags: Sendable {
+public struct MachineFlags: Sendable, Equatable {
     public var connected = false
     public var initializing = false
     public var homed = false
     public var interlock = false      // true = interlock circuit BROKEN (cover open)
     public var estop = false
     public var escRebooting = false
+    public var alarmed = false        // stat == .alarm or .shutdown (blocks motion)
     public var idle = true
 
     public init() {}
 
     public var safeToMove: Bool {
-        connected && !initializing && homed && !interlock && !estop && !escRebooting && !idleIsMoving
+        connected && !initializing && homed && !interlock && !estop && !escRebooting &&
+        !alarmed && !idleIsMoving
     }
     private var idleIsMoving: Bool { !idle }
 }
@@ -76,6 +78,9 @@ public struct StatusReport: Sendable {
     public var pos = MachinePosition()
     public var feed: Double = 0
     public var spindleSpeed: Double = 0
+    /// Spindle CONTROL state from `sr.spc` (0 = off, 1 = CW, 2 = CCW) — nil
+    /// when the profile omits it (review P1-5).
+    public var spindleState: Int?
     public var homedFlags: UInt = 0
     public var raw: [String: Double] = [:]
     public init() {}

@@ -92,8 +92,8 @@ struct ContentView: View {
                 statusPill(
                     title: model.connected ? model.status.stat.description : "Offline",
                     systemImage: "waveform.path.ecg",
-                    ok: model.connected && !model.flags.estop,
-                    warn: model.flags.estop
+                    ok: model.connected && !model.flags.estop && !model.flags.alarmed,
+                    warn: model.flags.estop || model.flags.alarmed
                 )
                 if model.firmwareVersion > 0 {
                     Text(String(format: "fw %.2f", model.firmwareVersion))
@@ -103,7 +103,7 @@ struct ContentView: View {
 
             Spacer()
 
-            Button(action: model.cancelStream) {
+            Button(action: model.emergencyStop) {
                 Label("EMERGENCY STOP", systemImage: "octagon.fill")
                     .font(.system(size: 12, weight: .bold))
                     .padding(.horizontal, 6)
@@ -155,6 +155,7 @@ struct ContentView: View {
         ZStack {
             ToolpathPreviewView(
                 segments: model.parsed?.segments ?? [],
+                programID: model.parsed?.id,
                 bounds: model.parsed?.bounds,
                 limits: model.limits,
                 workOrigin: model.workOrigin,
@@ -419,7 +420,8 @@ struct ContentView: View {
 
                     Button("Set Z = 0", action: model.setWorkOriginZFromProbe)
                         .buttonStyle(.bordered)
-                        .disabled(model.lastProbeZ == nil || !model.connected)
+                        .disabled(model.lastProbeZ == nil || !model.connected ||
+                                  !model.flags.idle || model.streaming || model.probing)
                 }
             }
             .padding(6)
@@ -503,12 +505,21 @@ struct ContentView: View {
                     HStack { ProgressView().controlSize(.small); Text("Parsing…").font(.caption) }
                 }
 
+                if !model.programSafetyIssues.isEmpty {
+                    ForEach(model.programSafetyIssues, id: \.self) { issue in
+                        Label(issue, systemImage: "exclamationmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
                 HStack(spacing: 8) {
                     Button(action: model.startStream) {
                         Label("Start Cut", systemImage: "play.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!model.motionAllowed || model.streaming || model.parsed == nil)
+                    .disabled(!model.motionAllowed || model.streaming || model.parsed == nil ||
+                              !model.programSafetyIssues.isEmpty)
 
                     Button(action: model.pauseStream) {
                         Label("Pause", systemImage: "pause.fill")
@@ -574,8 +585,12 @@ struct ContentView: View {
         guard let provider = providers.first else { return false }
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             guard let data = item as? Data,
-                  let url = URL(dataRepresentation: data, relativeTo: nil),
-                  let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+                  let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+            // size + regular-file checks BEFORE reading any bytes (review P2-1)
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize, size < 50_000_000 else { return }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
             Task { @MainActor in
                 model.loadGCode(text: text, name: url.lastPathComponent)
             }

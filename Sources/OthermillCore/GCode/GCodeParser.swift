@@ -15,7 +15,7 @@ public struct ParsedProgram: Sendable {
     public var spindleOnLines: [(line: Int, rpm: Int)] = []
     public var bounds: (min: SIMD3<Double>, max: SIMD3<Double>) = (SIMD3(0, 0, 0), SIMD3(0, 0, 0))
     public var lineCount = 0
-    /// Comment-stripped, allowlist-checked lines safe to stream.
+    /// Allowlist-checked, canonically re-serialized lines safe to stream.
     public var streamableLines: [String] = []
     /// Lines rejected by the adversarial allowlist (index + text + reason).
     public var rejected: [(index: Int, text: String, reason: String)] = []
@@ -24,34 +24,35 @@ public struct ParsedProgram: Sendable {
 }
 
 /// Minimal G-code interpreter for toolpath preview + streaming prep.
-/// Supports G0/G1/G2/G3 (IJ arc form, chord-approximated, full circles),
-/// G90/G91, G20/G21, G53, M3/M4/M5, modal continuation, and a strict
-/// adversarial allowlist: untrusted files may only use motion-class codes —
-/// JSON/control characters, G10/G28/G30/G38/G53/G92, and unknown M-codes are
-/// rejected (review P0-SEC-1).
+///
+/// Security model (review P0-5): untrusted files get a strict full-line lexer —
+/// every word must parse completely (`strtod`-style prefix parsing is NOT
+/// accepted: `G53-0` / `S99999-0` / `X500-0` are rejected whole), only
+/// whitelisted G/M codes and parameter letters pass, and **canonically
+/// re-serialized** words (never the raw input line) go into `streamableLines`.
+/// WCS switching (G54–G59), planes (G17–G19), R/K words, M4, G10/G28/G30/G38/
+/// G53/G92 and M0/M1/M6 are rejected outright.
 public enum GCodeParser {
     /// Characters that must never reach the firmware from an untrusted file:
     /// JSON braces, TinyG query/override chars, feedhold/resume, program %.
-    static let forbiddenCharacters: Set<Character> = ["{", "}", "$", "?", "!", "~", "%", "="]
+    static let forbiddenCharacters: Set<Character> = ["{", "}", "$", "?", "!", "~", "%", "=",
+                                                      "/", "*", "#", "[", "]", ","]
 
-    /// Strict allowlist for untrusted programs. `G53` is rejected: a downloaded
-    /// file has no business driving machine coordinates.
-    static let allowedGCodes: Set<Int> = [0, 1, 2, 3, 4, 17, 18, 19, 20, 21,
-                                          40, 49, 54, 55, 56, 57, 58, 59, 80, 90, 91, 94]
-    static let allowedMCodes: Set<Int> = [2, 3, 4, 5, 30]
-    static let allowedLetters: Set<Character> = ["G", "M", "X", "Y", "Z", "I", "J", "K",
-                                                 "R", "F", "S", "P", "N"]
+    /// Strict allowlist for untrusted programs (review P0-5.2): WCS codes and
+    /// secondary planes removed — a downloaded file has no business switching
+    /// coordinate systems or planes, and bracket caches live in G57/G58.
+    static let allowedGCodes: Set<Int> = [0, 1, 2, 3, 4, 20, 21, 40, 49, 80, 90, 91, 94]
+    static let allowedMCodes: Set<Int> = [2, 3, 5, 30]   // M4 (CCW) rejected
+    static let allowedLetters: Set<Character> = ["G", "M", "X", "Y", "Z", "I", "J", "F", "S", "P", "N"]
 
     public static func parse(_ text: String) -> ParsedProgram {
         var p = ParsedProgram()
         var pos = SIMD3<Double>(0, 0, 0)
         var absolute = true
         var mm = true
-        var machineCoords = false   // G53 on the current line (preview only)
         var lastMotionMode: Int?    // modal G0–G3 continuation
 
         func coord(_ raw: Double, axis: Int) -> Double {
-            if machineCoords { return raw }
             if absolute { return raw }
             switch axis {
             case 0: return pos.x + raw
@@ -70,6 +71,14 @@ public enum GCodeParser {
             p.lineCount = idx + 1
             var line = rawLine
             if let semi = line.firstIndex(of: ";") { line = String(line[..<semi]) }
+            // unclosed comment → the whole tail is a comment, but a stray "("
+            // with no ")" means we cannot know where it ends → reject
+            let opens = line.filter { $0 == "(" }.count
+            let closes = line.filter { $0 == ")" }.count
+            if opens > closes {
+                p.rejected.append((idx, String(rawLine.prefix(120)), "unterminated '(' comment"))
+                continue
+            }
             while let o = line.firstIndex(of: "("), let c = line.firstIndex(of: ")"), o < c {
                 line.removeSubrange(o...c)
             }
@@ -94,58 +103,56 @@ public enum GCodeParser {
                 continue
             }
 
-            let upper = t.uppercased()
-            let words = tokenize(upper)
-
-            // word allowlist
-            if let bad = words.first(where: { !allowedLetters.contains($0.0) }) {
-                p.rejected.append((idx, String(t.prefix(120)), "unexpected word '\(bad.0)'"))
+            // ---- strict full-line lexer (review P0-5.1) ----
+            // every word must parse COMPLETELY; the emitted line is the
+            // canonical re-serialization, never the raw input
+            guard let canonical = lexStrict(t.uppercased()) else {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "malformed word (strtod-prefix tricks are rejected whole)"))
                 continue
             }
 
-            // G/M allowlist (fractional G-codes like G38.2 fail Int(exactly:) → rejected)
-            for (letter, value) in words {
-                guard let code = Int(exactly: value) else {
-                    p.rejected.append((idx, String(t.prefix(120)), "unparseable \(letter)-word"))
-                    continue // handled per-word below
-                }
-                switch letter {
-                case "G" where !allowedGCodes.contains(code):
-                    p.rejected.append((idx, String(t.prefix(120)), "G\(code) is not allowed from a file"))
-                case "M" where !allowedMCodes.contains(code):
-                    p.rejected.append((idx, String(t.prefix(120)), "M\(code) is not allowed from a file"))
-                default: break
+            // word/code allowlist
+            var rejection: String?
+            for word in canonical {
+                if word.letter == "G", let code = Int(exactly: word.value) {
+                    if !allowedGCodes.contains(code) {
+                        rejection = "G\(code) is not allowed from a file"
+                        break
+                    }
+                } else if word.letter == "M", let code = Int(exactly: word.value) {
+                    if !allowedMCodes.contains(code) {
+                        rejection = "M\(code) is not allowed from a file"
+                        break
+                    }
                 }
             }
-            if p.rejected.last?.index == idx { continue }
+            if let rejection {
+                p.rejected.append((idx, String(t.prefix(120)), rejection))
+                continue
+            }
+
+            let words = canonical.map { ($0.letter, $0.value) }
 
             if words.contains(where: { $0.0 == "G" && $0.1 == 90 }) { absolute = true }
             if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) { absolute = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 20 }) { mm = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 21 }) { mm = true }
-            machineCoords = words.contains(where: { $0.0 == "G" && $0.1 == 53 })
-            if machineCoords {
-                p.rejected.append((idx, String(t.prefix(120)), "G53 machine-coordinate motion is not allowed from a file"))
-                continue
-            }
 
-            // EVERY S word counts (modal/split-line/duplicate S, M4 included)
-            for (letter, value) in words where letter == "S" && value.isFinite && value >= 0 {
-                let rpm = Int(min(value, 999_999))
+            // EVERY S word counts (modal/split-line, M4 already rejected)
+            for word in canonical where word.letter == "S" && word.value.isFinite && word.value >= 0 {
+                let rpm = Int(min(word.value, 999_999))
                 p.spindleOnLines.append((idx, rpm))
                 p.maxRequestedRPM = max(p.maxRequestedRPM, rpm)
             }
 
-            p.streamableLines.append(t)
+            p.streamableLines.append(canonical.map { $0.wireString }.joined(separator: " "))
 
             let motionWord = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) }
             if let mw = motionWord { lastMotionMode = Int(mw.1) }
             let hasAxis = words.contains { "XYZ".contains($0.0) }
             let motion = motionWord.map { Int($0.1) } ?? lastMotionMode
-            guard let m = motion, hasAxis else {
-                machineCoords = false
-                continue
-            }
+            guard let m = motion, hasAxis else { continue }
 
             var target = pos
             var got = false
@@ -196,7 +203,6 @@ public enum GCodeParser {
                                                   rapid: m == 0, line: idx))
                 pos = target
             }
-            machineCoords = false
         }
 
         var mn = SIMD3<Double>(Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude)
@@ -212,27 +218,59 @@ public enum GCodeParser {
         return p
     }
 
+    // MARK: - Strict lexer
+
+    struct LexWord {
+        let letter: Character
+        let value: Double
+        var wireString: String {
+            let v = (value == 0 || value == -0.0) ? 0.0 : value   // normalize -0
+            if v == v.rounded(.towardZero) && abs(v) < 1e15 {
+                return "\(letter)\(Int(v))"
+            }
+            return "\(letter)" + String(format: "%.4f", v)
+                       .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)
+                       .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
+        }
+    }
+
+    /// Lexes an uppercase G-code line. Returns nil when ANY character is
+    /// unrecognized or any number is malformed — the caller rejects the whole
+    /// line (a C `strtod` would happily execute `G53-0` as `G53`; we will not).
+    static func lexStrict(_ line: String) -> [LexWord]? {
+        var out: [LexWord] = []
+        var letter: Character?
+        var num = ""
+        func flush() -> Bool {
+            guard let l = letter else { return num.isEmpty }
+            guard !num.isEmpty else { return false }        // bare letter
+            guard let v = Double(num), v.isFinite else { return false }  // malformed number
+            out.append(LexWord(letter: l, value: v))
+            num = ""
+            return true
+        }
+        for ch in line {
+            if ch == " " || ch == "\t" { continue }          // word separator
+            if ch.isLetter {
+                if !flush() { return nil }
+                letter = ch
+            } else if ch.isNumber || ch == "." {
+                num.append(ch)
+            } else if ch == "-" {
+                // minus only valid as the first char of a number
+                if !num.isEmpty { return nil }
+                num.append(ch)
+            } else {
+                return nil                                   // any other char: reject whole line
+            }
+        }
+        guard flush() else { return nil }
+        return out
+    }
+
     /// Splits a line into (letter, value) words. Malformed numbers
     /// (`X1.2.3`) yield nothing for that letter instead of a silent 0.
     public static func tokenize(_ line: String) -> [(Character, Double)] {
-        var out: [(Character, Double)] = []
-        var letter: Character?
-        var num = ""
-        func flush() {
-            if let l = letter, !num.isEmpty, let v = Double(num), v.isFinite {
-                out.append((l, v))
-            }
-            num = ""
-        }
-        for ch in line {
-            if ch.isLetter {
-                flush()
-                letter = ch
-            } else if ch.isNumber || ch == "." || ch == "-" || ch == "+" {
-                num.append(ch)
-            }
-        }
-        flush()
-        return out
+        lexStrict(line)?.map { ($0.letter, $0.value) } ?? []
     }
 }

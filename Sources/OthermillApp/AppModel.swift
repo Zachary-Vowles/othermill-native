@@ -25,7 +25,7 @@ final class AppModel: ObservableObject {
     @Published var spindleRPM: Double = 12000
     @Published var spindleRunning = false
     @Published var probeStartZ: Double = -5
-    @Published var probeDistance: Double = -100
+    @Published var probeDistance: Double = -50
     @Published var probeSpeed: Double = 100
     @Published var probing = false
     @Published var lastProbeZ: Double?
@@ -97,7 +97,9 @@ final class AppModel: ObservableObject {
                 // Real spindle state — but ONLY when the sr profile actually
                 // delivered sps (Type 1/3 profiles may omit it; clobbering the
                 // flag would fake "spindle stopped" while cutting — review P0-4)
-                if s.raw["sps"] != nil {
+                if let spc = s.spindleState {
+                    self?.spindleRunning = (spc != 0)   // spc = control state (P1-5)
+                } else if s.raw["sps"] != nil {
                     self?.spindleRunning = s.spindleSpeed > 50
                 }
                 self?.updateSleepLock()
@@ -111,6 +113,7 @@ final class AppModel: ObservableObject {
                 self?.connected = false
                 self?.spindleRunning = false
                 self?.streaming = false
+                self?.updateSleepLock()   // release the assertion (review P2-3)
                 self?.appendLog("-- disconnected: \(reason) --", received: false)
             }
         }
@@ -132,7 +135,8 @@ final class AppModel: ObservableObject {
     /// macOS idle-sleep prevention while the spindle runs or a job streams
     /// (a sleeping Mac mid-cut is a fire/broken-tool hazard).
     private func updateSleepLock() {
-        let need = streaming || spindleRunning
+        let need = streaming || spindleRunning || probing ||
+                   continuousJogActive || (connected && !flags.idle)
         if need && sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
@@ -172,6 +176,7 @@ final class AppModel: ObservableObject {
         if let startupError { return startupError }
         if !connected { return "Connect your Othermill via USB to begin." }
         if flags.estop { return "Emergency Stop is active — twist-release the red button to reset." }
+        if flags.alarmed { return "Machine is in alarm/shutdown — clear the alarm and re-home before motion." }
         if flags.interlock { return "Safety cover is open — close the lid to enable motion and spindle." }
         if flags.escRebooting { return "Spindle controller (ESC) is initializing — wait a moment." }
         if flags.initializing { return "Initializing machine parameters…" }
@@ -314,6 +319,10 @@ final class AppModel: ObservableObject {
     }
 
     func setWorkOriginZFromProbe() {
+        guard flags.idle, !streaming, !probing else {
+            appendLog("Set Z = 0 blocked: machine is moving", received: false)
+            return
+        }
         guard let c = controller, let z = lastProbeZ else { return }
         // Only the work offset — the G55-C slot is the tool-LENGTH cache, not a
         // surface height (review: don't overwrite the tool-length offset).
@@ -329,6 +338,10 @@ final class AppModel: ObservableObject {
     }
 
     func loadGCode(text: String, name: String) {
+        guard !streaming else {
+            appendLog("refused: cannot swap programs mid-cut", received: false)
+            return
+        }
         guard text.utf8.count < 50_000_000 else {
             appendLog("refused: \(name) exceeds 50 MB", received: false)
             return
@@ -418,12 +431,29 @@ final class AppModel: ObservableObject {
     func pauseStream() { controller?.pause() }
     func resumeStream() { controller?.resume() }
 
-    func cancelStream() {
-        controller?.cancel(retractZ: true)   // feedhold + flush + M5 + G53 G0 Z0
+    func emergencyStop() {
+        // dispatched off @MainActor: serial I/O must never block the UI while
+        // halting (review P0-1.4); retractZ is ALWAYS false on E-Stop — no
+        // rapid axis motion while a tool may be entangled (review P0-1.3)
+        appendLog("-- EMERGENCY STOP: feedhold + flush + spindle off --", received: false)
+        let c = controller
+        streaming = false
         spindleRunning = false
+        updateSleepLock()
+        Task.detached(priority: .userInitiated) {
+            c?.cancel(retractZ: false, reason: .safetyStop)
+        }
+    }
+
+    func cancelStream() {
+        // operator "Cancel & Retract": halt now, Z retract only if homed+safe
+        appendLog("-- cancel: feedhold, flush, spindle off (+ retract if safe) --", received: false)
+        let c = controller
         streaming = false
         updateSleepLock()
-        appendLog("-- cancelled (feedhold, flush, spindle off + Z retract) --", received: false)
+        Task.detached(priority: .userInitiated) {
+            c?.cancel(retractZ: true, reason: .estopActive)
+        }
     }
 
     // MARK: pcb2gcode (Stage B.3)
@@ -444,11 +474,17 @@ final class AppModel: ObservableObject {
                 return (label, path)
             }
         guard !inputs.isEmpty else { pcbMessage = "choose at least one Gerber/Excellon file"; return }
-        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        // outDir: absolute, resolved, non-flag (review P1-6.1)
+        let safeOutDir = URL(fileURLWithPath: outDir).standardizedFileURL.path
+        guard !safeOutDir.hasPrefix("-") else {
+            pcbMessage = "output directory looks like a flag — refused"
+            return
+        }
+        try? FileManager.default.createDirectory(atPath: safeOutDir, withIntermediateDirectories: true)
 
         var args = [
             "--noconfigfile",               // never let a stray millproject hijack settings
-            "--output-dir", outDir,
+            "--output-dir", safeOutDir,
             "--metric", "--metricoutput",   // boolean flags (no path argument!)
             "--nog81", "--nog64",
             "--mill-diameter", String(format: "%.4f", currentMillDiameter),
@@ -464,7 +500,8 @@ final class AppModel: ObservableObject {
             case "front": args += ["--front", path]
             case "back": args += ["--back", path]
             default: args += ["--drill", path, "--drill-feed", "120", "--drill-speed", "8000",
-                              "--zdrill", "-1.7", "--zchange", "2.0"]
+                              "--zdrill", String(format: "%.2f", -(currentDrillDepth + 0.2)),
+                              "--zchange", "2.0"]
             }
         }
 
@@ -488,14 +525,15 @@ final class AppModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.pcbRunning = false
-                    self.pcbMessage = ok ? "Generated G-code in \(outDir)" : "pcb2gcode error:\n" + String(out.suffix(500))
+                    self.pcbMessage = ok ? "Generated G-code in \(safeOutDir)" : "pcb2gcode error:\n" + String(out.suffix(500))
                     if ok {
                         // load only .ngc files produced by THIS run (mtime after start)
                         let fm = FileManager.default
-                        if let files = try? fm.contentsOfDirectory(atPath: outDir) {
+                        if let files = try? fm.contentsOfDirectory(atPath: safeOutDir) {
                             let ngc = files.filter { $0.hasSuffix(".ngc") }
                                 .compactMap { name -> (Date, String)? in
-                                    let p = outDir + "/" + name
+                                    let p = safeOutDir + "/" + name
+                                    guard (try? fm.attributesOfItem(atPath: p)[.type] as? FileAttributeType) == .typeRegular else { return nil }
                                     guard let attr = try? fm.attributesOfItem(atPath: p),
                                           let d = attr[.modificationDate] as? Date,
                                           d >= runStart else { return nil }
@@ -503,6 +541,7 @@ final class AppModel: ObservableObject {
                                 }
                                 .max { $0.0 < $1.0 }
                             if let newest = ngc?.1,
+                               (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: newest, encoding: .utf8) {
                                 self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
                             }
@@ -522,16 +561,24 @@ final class AppModel: ObservableObject {
         selectedMachine?.type == .avrFTDI ? "V1" : (selectedMachine?.type == .armAtmel ? "Pro" : "V2")
     }
 
-    /// Live work-origin offset (sr ofsx/ofsy/ofsz) — maps work-coordinate
-    /// toolpaths into the machine frame for the 3D preview.
+    /// Live work-origin offset — derived from `mpos − pos` (always present in
+    /// the ARM sr profile; review P1-3), falling back to ofsx/y/z on profiles
+    /// that never report posx/y/z.
     var workOrigin: SIMD3<Double> {
-        SIMD3(status.raw["ofsx"] ?? 0, status.raw["ofsy"] ?? 0, status.raw["ofsz"] ?? 0)
+        if status.raw["posx"] != nil || status.raw["posy"] != nil || status.raw["posz"] != nil {
+            return SIMD3(status.mpos.x - status.pos.x,
+                         status.mpos.y - status.pos.y,
+                         status.mpos.z - status.pos.z)
+        }
+        return SIMD3(status.raw["ofsx"] ?? 0, status.raw["ofsy"] ?? 0, status.raw["ofsz"] ?? 0)
     }
 
-    /// Tip diameter (mm) from the selected tool's profile — last point holds the tip.
+    /// Cutting diameter (mm) from the tool profile: tip point for pointed
+    /// tools, max profile diameter for end/ball mills (review P1-6.4).
     var currentMillDiameter: Double {
-        if let tip = library?.tools[safe: selectedToolIndex]?.profile?.last?.first, tip > 0 {
-            return tip
+        if let profile = library?.tools[safe: selectedToolIndex]?.profile {
+            let diameters = profile.compactMap { $0.first }.filter { $0 > 0 }
+            if let maxD = diameters.max() { return maxD }
         }
         return 3.175
     }
@@ -541,7 +588,14 @@ final class AppModel: ObservableObject {
     }
 
     var currentSpindleSpeed: Double {
-        library?.tools[safe: selectedToolIndex]?.params(forMill: currentMillVersion)?.spindle_speed ?? 16500
+        let raw = library?.tools[safe: selectedToolIndex]?
+            .params(forMill: currentMillVersion)?.spindle_speed ?? 12000
+        return min(raw, Double(maxRPM))   // V1 tools without V1 params must not overspeed (P1-6)
+    }
+
+    /// Selected laminate thickness + breakthrough → drill depth (review P1-6.4)
+    var currentDrillDepth: Double {
+        library?.laminates[safe: selectedLaminateIndex]?.sizes.first?.depth ?? 1.6
     }
 }
 

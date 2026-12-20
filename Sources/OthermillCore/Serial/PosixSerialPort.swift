@@ -60,7 +60,7 @@ public final class PosixSerialPort: @unchecked Sendable {
             ioQueue.sync { }   // let any in-flight I/O drain before re-open
         }
 
-        let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)
         guard f >= 0 else { return false }
         // exclusive access: no second process can interleave bytes mid-line;
         // if the lock cannot be taken, someone else owns this port
@@ -114,8 +114,10 @@ public final class PosixSerialPort: @unchecked Sendable {
         src.setEventHandler { [weak self] in
             self?.pump()
         }
-        src.setCancelHandler { [f] in
-            Darwin.close(f)
+        // close ONLY on the io queue so no in-flight write/drain can touch a
+        // closed (or OS-recycled) descriptor (review P0-7.1)
+        src.setCancelHandler { [f, ioQueue] in
+            ioQueue.async { Darwin.close(f) }
         }
         src.resume()
         stateLock.lock()
@@ -179,7 +181,11 @@ public final class PosixSerialPort: @unchecked Sendable {
         stateLock.unlock()
         guard !alreadyClosed else { return }
         src?.cancel()
-        onDisconnected?(reason)
+        // dispatched off the io queue — a callback that touches write()/close()
+        // must not deadlock ioQueue.sync (review P0-7.2)
+        DispatchQueue.global().async { [weak self] in
+            self?.onDisconnected?(reason)
+        }
     }
 
     @discardableResult
@@ -229,6 +235,59 @@ public final class PosixSerialPort: @unchecked Sendable {
             let f = fd
             let closedNow = closed
             stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            _ = tcdrain(f)
+        }
+    }
+
+    /// Flush TX only — used BEFORE writing halt bytes so the halt itself is
+    /// never discarded (review P0-1.1).
+    public func flushTX() {
+        stateLock.lock()
+        buffer.removeAll(keepingCapacity: true)
+        let isClosed = closed
+        stateLock.unlock()
+        guard !isClosed else { return }
+        ioQueue.sync {
+            stateLock.lock()
+            let f = fd
+            let closedNow = closed
+            stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            tcflush(f, TCOFLUSH)
+        }
+    }
+
+    /// Flush RX only — used AFTER halt bytes are on the wire.
+    public func flushRX() {
+        stateLock.lock()
+        buffer.removeAll(keepingCapacity: true)
+        let isClosed = closed
+        stateLock.unlock()
+        guard !isClosed else { return }
+        ioQueue.sync {
+            stateLock.lock()
+            let f = fd
+            let closedNow = closed
+            stateLock.unlock()
+            guard !closedNow, f >= 0 else { return }
+            tcflush(f, TCIFLUSH)
+        }
+    }
+
+    /// Fire-and-forget drain — tcdrain can block indefinitely on a stalled USB
+    /// CDC device and must never run synchronously on the caller thread (P0-7.2).
+    public func drainAsync() {
+        stateLock.lock()
+        let isClosed = closed
+        stateLock.unlock()
+        guard !isClosed else { return }
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let f = self.fd
+            let closedNow = self.closed
+            self.stateLock.unlock()
             guard !closedNow, f >= 0 else { return }
             _ = tcdrain(f)
         }
