@@ -14,23 +14,30 @@ public enum MachineArch: Sendable {
     case arm    // tinyGType 2/3
 }
 
-/// Admission control + response accounting, faithful to the decompiled
-/// `OTinyGWriter` behavior (protocol spec §5.3).
+/// Admission control + response accounting, mirroring the decompiled
+/// `OTinyGWriter` (protocol spec §5.3) with two corrections found in
+/// hardware bring-up review:
+///  - AVR `charWindow` is a true sliding window (decrement on send, refill
+///    from footers and the `{"r":{"rx":N}}` readback).
+///  - ARM motion credits pipeline (consume 1 per motion line, refill from
+///    footers and `{"qr":N}`) instead of serializing to one line in flight.
 public struct FlowController: Sendable {
     public var arch: MachineArch
 
-    // Character-counting window (AVR)
-    public var charWindow: Int      // free chars in machine RX buffer
-    // Line-mode window (ARM)
-    public var pendingBytes: Int    // bytes sent but not yet processed
-    public var lineCredits: Int     // motion look-ahead credits, 28 total
+    // Character-counting window (AVR): free chars in the machine's RX buffer
+    public var charWindow: Int
+    // Line-mode window (ARM): bytes sent but not yet processed
+    public var pendingBytes: Int
+    public var lineCredits: Int     // planner look-ahead credits, 28 total
     public var awaitingInitResponse: Bool
     public var killFlag: Bool
 
     public static let plannerCredits = 28
     public static let charWindowMax = 255
     public static let charWindowReserve = 52
-    public static let pendingBytesMax = 1000 // app checks < 1001
+    public static let pendingBytesMax = 1000
+    /// Motion lines pipeline while at least this many credits remain.
+    public static let motionCreditFloor = 8
 
     public init(arch: MachineArch) {
         self.arch = arch
@@ -47,67 +54,77 @@ public struct FlowController: Sendable {
         awaitingInitResponse = false
     }
 
-    /// Whether `line` may be transmitted now. Returns an advisory negative
-    /// "wait" code or 0 when admitted (codes mirror the original enum).
+    /// `{"r":{"rx":N}}` readback — the AVR's free RX byte count.
+    public mutating func processRXReport(_ free: Int) {
+        guard arch == .avr else { return }
+        charWindow = max(0, min(Self.charWindowMax, free))
+    }
+
+    /// Admission check. `line` is the payload WITHOUT the trailing newline;
+    /// the newline the writer will append is accounted internally (+1 byte),
+    /// matching `f[2] = linelen + 1` on the machine side.
     public mutating func canSend(_ line: String, type: LineType) -> Int {
         if killFlag { return -1 }
+        let wireLen = line.utf8.count + 1
         switch type {
         case .feedholdRaw:
             return 0
         case .comment:
-            return -5 // handled locally by the caller (didWriteLine, not transmitted)
+            return -5 // handled locally by the caller (never transmitted)
         case .motion:
             if line.isEmpty { return -5 }
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
-            if lineCredits < Self.plannerCredits { return -7 }
+            if lineCredits < Self.motionCreditFloor { return -7 }
             if pendingBytes >= Self.pendingBytesMax { return -1 }
+            if arch == .avr {
+                if charWindow < wireLen { return -2 }
+                if charWindow - wireLen < Self.charWindowReserve { return -2 }
+            }
             return 0
         case .gcode:
             if line.isEmpty { return -5 }
             if lineCredits < 5 { return -3 }
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
             if arch == .avr {
-                if charWindow < Self.charWindowMax,
-                   charWindow - line.utf8.count < Self.charWindowReserve {
-                    return -2
-                }
+                if charWindow < wireLen { return -2 }
+                if charWindow - wireLen < Self.charWindowReserve { return -2 }
                 return killFlag ? -1 : 0
             }
             if pendingBytes >= Self.pendingBytesMax { return -1 }
             return 0
         case .request:
             if awaitingInitResponse && pendingBytes > 0 { return -1 }
-            if arch == .arm && pendingBytes >= Self.pendingBytesMax { return -1 }
             if arch == .avr {
-                if charWindow < Self.charWindowMax,
-                   charWindow - line.utf8.count < Self.charWindowReserve {
-                    return -2
-                }
+                if charWindow < wireLen { return -2 }
+                if charWindow - wireLen < Self.charWindowReserve { return -2 }
             }
+            if arch == .arm && pendingBytes >= Self.pendingBytesMax { return -1 }
             return 0
         }
     }
 
-    /// Called when a line has actually been written to the port.
-    public mutating func didSend(_ line: String, type: LineType) {
-        if line.contains("%") {
-            // flush boundary: dumps buffers and re-arms after 1 s in the app
+    /// Called when `line` (the exact string passed to canSend) is written.
+    /// `wirePayload` is what actually went out the port (line + terminator).
+    public mutating func didSend(line: String, wirePayload: String, type: LineType) {
+        if wirePayload.contains("%") {
             clearFlowControlState()
             killFlag = true
             return
         }
         awaitingInitResponse = (type == .request)
         guard type != .feedholdRaw else { return }
-        pendingBytes += line.utf8.count
-        if type == .motion { lineCredits -= 1 }
+        let wireLen = wirePayload.utf8.count
+        pendingBytes += wireLen
+        if arch == .avr {
+            // sliding window: bytes just consumed
+            charWindow = max(0, charWindow - wireLen)
+        }
+        if type == .motion { lineCredits = max(0, lineCredits - 1) }
     }
 
-    /// Called when a footer `f:[protocol, status, linelen]` arrives.
-    /// `status` is returned for propagation (mirrors processResponseFlags).
+    /// Footer `f:[protocol, status, linelen]` — `linelen` is the processed
+    /// line length + 1; refills the AVR window and ARM pending/credit buckets.
     public mutating func processFooter(protocolVersion: Int, status: Int, processedLength: Int) -> Int {
-        if protocolVersion != 1 {
-            // "mismatched protocol version error" — warn, continue
-        }
         if processedLength > 0 {
             if arch == .avr {
                 charWindow = min(Self.charWindowMax, charWindow + processedLength)
@@ -119,8 +136,14 @@ public struct FlowController: Sendable {
         return status
     }
 
-    /// `{"qr":<buffers>}` restores motion credits directly.
+    /// `{"qr":N}` — planner buffers available; restores motion credits directly.
     public mutating func processQueueReport(buffersAvailable: Int) {
         lineCredits = min(Self.plannerCredits, max(lineCredits, buffersAvailable))
+    }
+
+    /// Finish the post-`%` flush pause (original: QTimer::singleShot(1000, finishFlush)).
+    public mutating func finishFlush() {
+        killFlag = false
+        clearFlowControlState()
     }
 }

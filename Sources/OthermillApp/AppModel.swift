@@ -51,6 +51,7 @@ final class AppModel: ObservableObject {
 
     private var controller: MachineController?
     private let templates: NCTemplates?
+    private var sleepActivity: NSObjectProtocol?
 
     struct LogLine: Identifiable {
         let id = UUID()
@@ -89,14 +90,28 @@ final class AppModel: ObservableObject {
             }
         }
         c.onStatus = { [weak self] s in
-            Task { @MainActor in self?.status = s }
+            Task { @MainActor in
+                self?.status = s
+                // real spindle state from the machine (M3 in G-code included)
+                self?.spindleRunning = s.spindleSpeed > 50
+                self?.updateSleepLock()
+            }
         }
         c.onStreamProgress = { [weak self] sent, total in
             Task { @MainActor in self?.streamProgress = (sent, total) }
         }
+        c.onDisconnected = { [weak self] reason in
+            Task { @MainActor in
+                self?.connected = false
+                self?.spindleRunning = false
+                self?.streaming = false
+                self?.appendLog("-- disconnected: \(reason) --", received: false)
+            }
+        }
         controller = c
         appendLog("-- connecting \(m.controlPort) (\(m.type.label)) --", received: false)
         connected = c.connect()
+        spindleRPM = min(max(spindleRPM, spindleRange.lowerBound), spindleRange.upperBound)
         if connected { readMachineSettings() }
     }
 
@@ -104,7 +119,22 @@ final class AppModel: ObservableObject {
         controller?.disconnect()
         connected = false
         spindleRunning = false
+        updateSleepLock()
         appendLog("-- disconnected --", received: false)
+    }
+
+    /// macOS idle-sleep prevention while the spindle runs or a job streams
+    /// (a sleeping Mac mid-cut is a fire/broken-tool hazard).
+    private func updateSleepLock() {
+        let need = streaming || spindleRunning
+        if need && sleepActivity == nil {
+            sleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                reason: "Othermill job running")
+        } else if !need, let a = sleepActivity {
+            ProcessInfo.processInfo.endActivity(a)
+            sleepActivity = nil
+        }
     }
 
     func readMachineSettings() {
@@ -145,12 +175,15 @@ final class AppModel: ObservableObject {
 
     // MARK: Work Origin Zeroing (G10 L2, §6.3)
 
+    /// Active WCS from `sr.coor` (1–6 → G54–G59). coor==0 (G53) falls back to
+    /// G55 — Bantam's standard work-offset convention.
     var activeCoordSystem: Int {
-        max(1, min(6, Int(status.raw["coor"] ?? 1)))
+        let c = Int(status.raw["coor"] ?? 1)
+        return (1...6).contains(c) ? c : 2
     }
 
     func zeroAxis(_ axis: String) {
-        guard connected, let c = controller else { return }
+        guard connected, flags.idle, !flags.isMovingFlag, let c = controller else { return }
         let m = status.mpos
         switch axis.lowercased() {
         case "x": c.setWorkOrigin(coord: activeCoordSystem, x: m.x, y: nil, z: nil)
@@ -162,12 +195,14 @@ final class AppModel: ObservableObject {
     }
 
     func zeroXY() {
-        guard connected, let c = controller else { return }
+        guard connected, flags.idle, !flags.isMovingFlag, let c = controller else { return }
         c.setWorkOrigin(coord: activeCoordSystem, x: status.mpos.x, y: status.mpos.y, z: nil)
         c.refreshStatus()
     }
 
     // MARK: Jogging (§6.5 — absolute machine-coordinate targets)
+    // Start/stop are serialized on the main actor so a feedhold can never
+    // overtake its own jog command (review P0-3).
 
     func jog(axis: String, direction: Double) {
         guard motionAllowed, let c = controller else { return }
@@ -179,7 +214,8 @@ final class AppModel: ObservableObject {
         default:  cur = status.mpos.z; mn = limits.min.z; mx = limits.max.z
         }
         let target = min(max(cur + direction * jogStep, mn), mx)
-        Task.detached { try? c.jog(axis: axis, toTarget: target) }
+        do { try c.jog(axis: axis, toTarget: target) }
+        catch { appendLog("jog blocked: \(error)", received: false) }
     }
 
     func jogTowardLimit(axis: String, positive: Bool) {
@@ -190,10 +226,13 @@ final class AppModel: ObservableObject {
         case "y": target = positive ? limits.max.y : limits.min.y
         default:  target = positive ? limits.max.z : limits.min.z
         }
-        Task.detached { try? c.jog(axis: axis, toTarget: target) }
+        do { try c.jog(axis: axis, toTarget: target) }
+        catch { appendLog("jog blocked: \(error)", received: false) }
     }
 
-    func stopJog() { controller?.pause() }   // feedhold ends a jog cycle
+    /// Feedhold + planner flush — cleanly ends a jog cycle (never leaves the
+    /// machine parked in Hold).
+    func stopJog() { controller?.stopJogNow() }
 
     // MARK: Spindle, Homing & Probing
 
@@ -242,8 +281,9 @@ final class AppModel: ObservableObject {
 
     func setWorkOriginZFromProbe() {
         guard let c = controller, let z = lastProbeZ else { return }
+        // Only the work offset — the G55-C slot is the tool-LENGTH cache, not a
+        // surface height (review: don't overwrite the tool-length offset).
         c.setWorkOrigin(coord: activeCoordSystem, x: nil, y: nil, z: z)
-        c.setToolOffset(z)
         c.refreshStatus()
     }
 
@@ -255,9 +295,12 @@ final class AppModel: ObservableObject {
     }
 
     func loadGCode(text: String, name: String) {
+        guard text.utf8.count < 50_000_000 else {
+            appendLog("refused: \(name) exceeds 50 MB", received: false)
+            return
+        }
         parsing = true
-        let progressText = "parsing \(name)…"
-        appendLog(progressText, received: false)
+        appendLog("parsing \(name)…", received: false)
         Task.detached { [weak self] in
             let p = GCodeParser.parse(text)
             await MainActor.run { [weak self] in
@@ -268,19 +311,59 @@ final class AppModel: ObservableObject {
                 self.parsing = false
                 self.streamProgress = (0, p.streamableLines.count)
                 self.setCamera(.fit)
-                self.appendLog("loaded \(name): \(p.segments.count) moves, \(p.streamableLines.count) lines", received: false)
+                var summary = "loaded \(name): \(p.segments.count) moves, \(p.streamableLines.count) lines"
+                if !p.rejected.isEmpty {
+                    summary += ", \(p.rejected.count) REJECTED lines (protocol/control characters)"
+                }
+                if p.maxRequestedRPM > 0 {
+                    summary += ", max S\(p.maxRequestedRPM)"
+                }
+                self.appendLog(summary, received: false)
             }
+        }
+    }
+
+    /// Pre-flight checks before cutting an untrusted file: rejected lines and
+    /// overspeed S-words block the start (review P0-SEC-1).
+    var programSafetyIssues: [String] {
+        guard let p = parsed else { return [] }
+        var issues: [String] = []
+        if !p.rejected.isEmpty {
+            issues.append("\(p.rejected.count) line(s) contain protocol/control characters — refusing to stream")
+        }
+        if p.maxRequestedRPM > maxRPM {
+            issues.append("file requests S\(p.maxRequestedRPM) — above this machine's \(maxRPM) RPM limit")
+        }
+        return issues
+    }
+
+    var maxRPM: Int {
+        controller?.maxRPM ?? (selectedMachine?.type == .avrFTDI ? 12000 : 16500)
+    }
+
+    var spindleRange: ClosedRange<Double> {
+        switch selectedMachine?.type {
+        case .avrFTDI: return 5000 ... 12000
+        case .armAtmel: return 5000 ... 28000
+        default: return 5000 ... 16500
         }
     }
 
     func startStream() {
         guard motionAllowed, let c = controller, !streaming, let p = parsed else { return }
+        let issues = programSafetyIssues
+        guard issues.isEmpty else {
+            appendLog("start refused: " + issues.joined(separator: " · "), received: false)
+            return
+        }
         streaming = true
         streamProgress = (0, p.streamableLines.count)
+        updateSleepLock()
         appendLog("-- streaming \(gcodeName ?? "program") (\(p.streamableLines.count) lines) --", received: false)
         c.runProgram(p.streamableLines) { [weak self] result in
             Task { @MainActor in
                 self?.streaming = false
+                self?.updateSleepLock()
                 switch result {
                 case .success: self?.appendLog("-- stream complete --", received: false)
                 case .failure(let e): self?.appendLog("-- stream ended: \(e) --", received: false)
@@ -293,10 +376,11 @@ final class AppModel: ObservableObject {
     func resumeStream() { controller?.resume() }
 
     func cancelStream() {
-        controller?.cancel(retractZ: true)   // PostCancel.nc: M5 + G53 G0 Z0
+        controller?.cancel(retractZ: true)   // feedhold + flush + M5 + G53 G0 Z0
         spindleRunning = false
         streaming = false
-        appendLog("-- cancelled (spindle off + Z retract) --", received: false)
+        updateSleepLock()
+        appendLog("-- cancelled (feedhold, flush, spindle off + Z retract) --", received: false)
     }
 
     // MARK: pcb2gcode (Stage B.3)
@@ -306,9 +390,21 @@ final class AppModel: ObservableObject {
             pcbMessage = "pcb2gcode not found at \(pcb2gcodePath) (brew install pcb2gcode)"
             return
         }
+        // argument-injection guard: paths must never start with "-" (review P0-SEC-2)
+        let inputs = [("front", gerberFront), ("back", gerberBack), ("drill", excellon)]
+            .compactMap { label, path -> (String, String)? in
+                guard let path, !path.isEmpty else { return nil }
+                guard !path.hasPrefix("-") else {
+                    pcbMessage = "\(label) path looks like a flag (\(path.prefix(24))…) — refused"
+                    return nil
+                }
+                return (label, path)
+            }
+        guard !inputs.isEmpty else { pcbMessage = "choose at least one Gerber/Excellon file"; return }
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
         var args = [
+            "--noconfigfile",               // never let a stray millproject hijack settings
             "--output-dir", outDir,
             "--metric", "--metricoutput",   // boolean flags (no path argument!)
             "--nog81", "--nog64",
@@ -320,17 +416,20 @@ final class AppModel: ObservableObject {
             "--mill-feed", String(Int(currentXYFeed)),
             "--mill-speed", String(Int(currentSpindleSpeed))
         ]
-        if let f = gerberFront, !f.isEmpty { args += ["--front", f] }
-        if let b = gerberBack, !b.isEmpty { args += ["--back", b] }
-        if let d = excellon, !d.isEmpty {
-            args += ["--drill", d, "--drill-feed", "120", "--drill-speed", "8000",
-                     "--drill-downto", "0.5", "--drill-depth", "-1.7"]
+        for (label, path) in inputs {
+            switch label {
+            case "front": args += ["--front", path]
+            case "back": args += ["--back", path]
+            default: args += ["--drill", path, "--drill-feed", "120", "--drill-speed", "8000",
+                              "--zdrill", "-1.7", "--zchange", "2.0"]
+            }
         }
 
         pcbRunning = true
         pcbMessage = "Generating toolpaths…"
         let pcbPath = pcb2gcodePath
         let capturedArgs = args
+        let runStart = Date()
         Task.detached { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pcbPath)
@@ -348,14 +447,15 @@ final class AppModel: ObservableObject {
                     self.pcbRunning = false
                     self.pcbMessage = ok ? "Generated G-code in \(outDir)" : "pcb2gcode error:\n" + String(out.suffix(500))
                     if ok {
-                        // load the newest generated .ngc in the output dir
+                        // load only .ngc files produced by THIS run (mtime after start)
                         let fm = FileManager.default
                         if let files = try? fm.contentsOfDirectory(atPath: outDir) {
                             let ngc = files.filter { $0.hasSuffix(".ngc") }
                                 .compactMap { name -> (Date, String)? in
                                     let p = outDir + "/" + name
                                     guard let attr = try? fm.attributesOfItem(atPath: p),
-                                          let d = attr[.modificationDate] as? Date else { return nil }
+                                          let d = attr[.modificationDate] as? Date,
+                                          d >= runStart else { return nil }
                                     return (d, p)
                                 }
                                 .max { $0.0 < $1.0 }
@@ -377,6 +477,12 @@ final class AppModel: ObservableObject {
 
     private var currentMillVersion: String {
         selectedMachine?.type == .avrFTDI ? "V1" : (selectedMachine?.type == .armAtmel ? "Pro" : "V2")
+    }
+
+    /// Live work-origin offset (sr ofsx/ofsy/ofsz) — maps work-coordinate
+    /// toolpaths into the machine frame for the 3D preview.
+    var workOrigin: SIMD3<Double> {
+        SIMD3(status.raw["ofsx"] ?? 0, status.raw["ofsy"] ?? 0, status.raw["ofsz"] ?? 0)
     }
 
     /// Tip diameter (mm) from the selected tool's profile — last point holds the tip.

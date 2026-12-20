@@ -96,11 +96,7 @@ public enum MachineDiscovery {
             .takeRetainedValue() as? String else { return nil }
 
         var registryPath = ""
-        if let pathName = IORegistryEntryCreateCFProperty(service, "IORegistryEntryName" as CFString,
-                                                          kCFAllocatorDefault, 0) {
-            _ = pathName.takeRetainedValue()
-        }
-        var ioPath = [CChar](repeating: 0, count: 512)
+        var ioPath = [CChar](repeating: 0, count: 1024)
         if IORegistryEntryGetPath(service, kIOServicePlane, &ioPath) == KERN_SUCCESS {
             registryPath = String(cString: ioPath)
         }
@@ -147,7 +143,11 @@ public enum MachineDiscovery {
                 .takeRetainedValue() as? String, productName.isEmpty {
                 productName = s
             }
-            if vid != 0 && pid != 0 && ifaceNumber != nil { break }
+            // keep walking to the device root so serial number + product name
+            // are always captured (early break can stop at the interface node)
+            if location != 0 && vid != 0 && pid != 0 && !serial.isEmpty && !productName.isEmpty {
+                break
+            }
         }
         if current != service { IOObjectRelease(current) }
 
@@ -163,18 +163,10 @@ public enum MachineDiscovery {
         for port in ports() {
             guard let type = tinyGType(vid: port.vendorID, pid: port.productID,
                                        registryPath: port.registryPath) else { continue }
-            let key: String
-            switch type {
-            case .avrFTDI:
-                // deviceKey: text after "/FT230X/" in the registry path
-                if let r = port.registryPath.range(of: "/FT230X/") {
-                    key = String(port.registryPath[r.upperBound...])
-                } else { key = port.serialNumber + port.registryPath }
-            case .armOpenMoko, .armAtmel:
-                // deviceKey: first path section of the interface key (device node)
-                let segs = port.registryPath.split(separator: "/").map(String.init)
-                key = segs.count >= 2 ? segs[segs.count - 2] : port.serialNumber
-            }
+            // Group by the physical USB device: locationID (+ serial) is shared
+            // by both interfaces of a composite device, so control (iface 0) and
+            // data (iface 1) land in the same bucket.
+            let key = "\(type.rawValue)-\(port.locationID)-\(port.serialNumber)"
             var entry = byKey[key] ?? (type, nil, nil, port.serialNumber, port.productName, 0)
             switch type {
             case .avrFTDI, .armAtmel:

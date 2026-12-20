@@ -25,11 +25,12 @@ public struct ToolDef: Sendable, Codable {
     public var group: String
     public var conductive: String?
     public var profile: [[Double]]?
-    public var params: [MillingParams]
+    // Several bundled tools (probe, large end mills) omit "params".
+    public var params: [MillingParams]?
 
     public var flutesInt: Int { Int(flutes) ?? 2 }
     public func params(forMill version: String) -> MillingParams? {
-        params.first { $0.millVersion == version }
+        params?.first { $0.millVersion == version }
     }
 }
 

@@ -61,6 +61,7 @@ public struct NCTemplates {
     }
 
     private func fmt(_ d: Double) -> String {
+        guard d.isFinite else { return "0" }
         if d == d.rounded(.towardZero) && abs(d) < 1e15 { return String(Int(d)) }
         return String(format: "%.3f", d)
             .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)
@@ -75,11 +76,14 @@ public struct NCTemplates {
     }
 
     /// ProbeCycleFinish.nc — optional V1 re-probe + retract.
-    public func probeCycleFinish(v1ReprobeRetract: Double? = nil, retract: Double? = nil, axis: String = "z") -> [String] {
+    /// `pos` is the RELATIVE probe distance reused for the slow V1 re-probe
+    /// (G38.2 with a zero-distance target is a no-op/error in G91).
+    public func probeCycleFinish(v1ReprobeRetract: Double? = nil, retract: Double? = nil,
+                                 axis: String = "z", pos: Double? = nil) -> [String] {
         var vars: Mustache.Context = ["axis": .string(axis)]
         if let r = v1ReprobeRetract {
             vars["v1ReprobeRetract"] = .double(r)
-            vars["pos"] = .double(0)
+            vars["pos"] = .double(pos ?? 0)
         }
         if let r = retract { vars["retract"] = .double(r) }
         return render("ProbeCycleFinish", vars)

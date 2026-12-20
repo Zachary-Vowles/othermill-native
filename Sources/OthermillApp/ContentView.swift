@@ -33,6 +33,10 @@ struct ContentView: View {
             GCodeOpenView(model: model)
         }
         .frame(minWidth: 1180, minHeight: 720)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            // window lost focus mid-hold → halt immediately (review P0-3)
+            model.stopJog()
+        }
     }
 
     // MARK: - Top Status Toolbar
@@ -148,6 +152,7 @@ struct ContentView: View {
                 segments: model.parsed?.segments ?? [],
                 bounds: model.parsed?.bounds,
                 limits: model.limits,
+                workOrigin: model.workOrigin,
                 toolPosition: model.status.mpos,
                 cameraPreset: model.cameraPreset,
                 cameraTrigger: model.cameraTrigger
@@ -427,14 +432,16 @@ struct ContentView: View {
                         .font(.subheadline.monospacedDigit().bold())
                 }
 
-                Slider(value: $model.spindleRPM, in: 5000 ... 27500, step: 500)
+                Slider(value: $model.spindleRPM, in: model.spindleRange, step: 500)
                     .disabled(!model.connected || model.spindleRunning)
 
                 HStack(spacing: 6) {
                     ForEach([8000, 12000, 16500, 24000], id: \.self) { rpm in
-                        Button("\(rpm / 1000)k") { model.spindleRPM = Double(rpm) }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                            .disabled(model.spindleRunning)
+                        if Double(rpm) <= model.spindleRange.upperBound {
+                            Button("\(rpm / 1000)k") { model.spindleRPM = Double(rpm) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                                .disabled(model.spindleRunning)
+                        }
                     }
                     Spacer()
                     Button(action: model.spindleToggle) {

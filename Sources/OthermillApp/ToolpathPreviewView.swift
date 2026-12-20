@@ -4,13 +4,25 @@ import OthermillCore
 
 /// SceneKit toolpath preview: low-glare slate background, live 3D cutter cone
 /// tracking the spindle position, camera presets (Top / Iso / Fit).
+///
+/// Coordinate mapping: CNC (x, y, z) → SceneKit (x, z, **-y**) — a proper
+/// right-handed rotation (determinant +1). The naive (x, z, y) swap mirrors
+/// every PCB layout (review finding). Toolpath segments are rendered in the
+/// machine frame using the live work offset (sr `ofsx/ofsy/ofsz`), so the
+/// cutter cone (mpos) lines up with the toolpath.
 struct ToolpathPreviewView: NSViewRepresentable {
     var segments: [ToolpathSegment]
     var bounds: (min: SIMD3<Double>, max: SIMD3<Double>)?
     var limits: MachineLimits
+    var workOrigin: SIMD3<Double>
     var toolPosition: MachinePosition
     var cameraPreset: AppModel.CameraPreset
     var cameraTrigger: UUID
+
+    /// scene position for a machine-frame point
+    private func mapPoint(_ mx: Double, _ my: Double, _ mz: Double) -> SCNVector3 {
+        SCNVector3(mx, mz, -my)
+    }
 
     func makeNSView(context: Context) -> SCNView {
         let view = SCNView()
@@ -23,12 +35,15 @@ struct ToolpathPreviewView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: SCNView, context: Context) {
-        if context.coordinator.lastSegmentCount != segments.count {
-            context.coordinator.lastSegmentCount = segments.count
+        let limitsKey = "\(limits.min.x),\(limits.min.y),\(limits.min.z),\(limits.max.x),\(limits.max.y),\(limits.max.z)"
+        let originKey = String(format: "%.3f,%.3f,%.3f", workOrigin.x, workOrigin.y, workOrigin.z)
+        let sceneKey = "\(segments.count)|\(limitsKey)|\(originKey)"
+        if context.coordinator.lastSceneKey != sceneKey {
+            context.coordinator.lastSceneKey = sceneKey
             rebuildScene(into: view, coordinator: context.coordinator)
         } else {
             // Update live cutter tip position without rebuilding geometry
-            context.coordinator.toolNode?.position = SCNVector3(toolPosition.x, toolPosition.z, toolPosition.y)
+            context.coordinator.toolNode?.position = mapPoint(toolPosition.x, toolPosition.y, toolPosition.z)
         }
         if context.coordinator.lastCameraTrigger != cameraTrigger {
             context.coordinator.lastCameraTrigger = cameraTrigger
@@ -39,7 +54,7 @@ struct ToolpathPreviewView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator {
-        var lastSegmentCount = -1
+        var lastSceneKey = ""
         var lastCameraTrigger = UUID()
         var toolNode: SCNNode?
         var cameraNode: SCNNode?
@@ -58,17 +73,17 @@ struct ToolpathPreviewView: NSViewRepresentable {
         let bed = SCNBox(width: w, height: 1.5, length: l, chamferRadius: 0)
         bed.firstMaterial?.diffuse.contents = NSColor(white: 0.18, alpha: 0.9)
         let bedNode = SCNNode(geometry: bed)
-        bedNode.position = SCNVector3(cx, limits.min.z - 0.75, cy)
+        bedNode.position = mapPoint(cx, cy, limits.min.z - 0.75)
         scene.rootNode.addChildNode(bedNode)
 
         // Subtle bed grid
         let grid = SCNGeometry.grid(width: w, length: l, divisions: 14)
         grid.firstMaterial?.diffuse.contents = NSColor(white: 0.28, alpha: 0.65)
         let gridNode = SCNNode(geometry: grid)
-        gridNode.position = SCNVector3(cx, limits.min.z + 0.05, cy)
+        gridNode.position = mapPoint(cx, cy, limits.min.z + 0.05)
         scene.rootNode.addChildNode(gridNode)
 
-        // Toolpaths: teal-green cuts, coral rapids
+        // Toolpaths in MACHINE frame (work origin applied), teal cuts / coral rapids
         func addPath(_ segs: [ToolpathSegment], _ color: NSColor) {
             guard !segs.isEmpty else { return }
             var verts: [SCNVector3] = []
@@ -77,8 +92,8 @@ struct ToolpathPreviewView: NSViewRepresentable {
             idx.reserveCapacity(segs.count * 2)
             for s in segs {
                 let base = Int32(verts.count)
-                verts.append(SCNVector3(s.from.x, s.from.z, s.from.y))
-                verts.append(SCNVector3(s.to.x, s.to.z, s.to.y))
+                verts.append(mapPoint(s.from.x + workOrigin.x, s.from.y + workOrigin.y, s.from.z + workOrigin.z))
+                verts.append(mapPoint(s.to.x + workOrigin.x, s.to.y + workOrigin.y, s.to.z + workOrigin.z))
                 idx.append(base); idx.append(base + 1)
             }
             let geo = SCNGeometry(
@@ -101,7 +116,7 @@ struct ToolpathPreviewView: NSViewRepresentable {
         let coneNode = SCNNode(geometry: cone)
         coneNode.position = SCNVector3(0, 7.0, 0)   // tip sits at holder origin
         toolHolder.addChildNode(coneNode)
-        toolHolder.position = SCNVector3(toolPosition.x, toolPosition.z, toolPosition.y)
+        toolHolder.position = mapPoint(toolPosition.x, toolPosition.y, toolPosition.z)
         scene.rootNode.addChildNode(toolHolder)
         coordinator.toolNode = toolHolder
 
@@ -126,21 +141,22 @@ struct ToolpathPreviewView: NSViewRepresentable {
         SCNTransaction.animationDuration = 0.25
         switch preset {
         case .top:
-            camNode.position = SCNVector3(cx, cz + 240, cy + 0.01)
-            camNode.look(at: SCNVector3(cx, cz, cy))
+            camNode.position = mapPoint(cx, cy, cz + 240)
+            camNode.look(at: mapPoint(cx, cy, cz))
         case .fit where !segments.isEmpty:
             if let b = bounds {
-                let bx = (b.min.x + b.max.x) / 2
-                let by = (b.min.y + b.max.y) / 2
-                let bz = (b.min.z + b.max.z) / 2
+                let bx = (b.min.x + b.max.x) / 2 + workOrigin.x
+                let by = (b.min.y + b.max.y) / 2 + workOrigin.y
+                let bz = (b.min.z + b.max.z) / 2 + workOrigin.z
                 let span = max(40, max(b.max.x - b.min.x, b.max.y - b.min.y) * 1.45)
-                camNode.position = SCNVector3(bx + span * 0.45, bz + span * 0.85, by + span * 0.65)
-                camNode.look(at: SCNVector3(bx, bz, by))
+                // isometric from machine +X/+Y (scene -Z side), above
+                camNode.position = SCNVector3(bx + span * 0.45, bz + span * 0.85, -by + span * 0.65)
+                camNode.look(at: mapPoint(bx, by, bz))
             }
         default: // .isometric
             let dist = max(160, Double(max(limits.max.x, limits.max.y)) * 1.85)
-            camNode.position = SCNVector3(cx + dist * 0.65, cz + dist * 0.75, cy + dist * 0.75)
-            camNode.look(at: SCNVector3(cx, cz, cy))
+            camNode.position = SCNVector3(cx + dist * 0.65, cz + dist * 0.75, -cy + dist * 0.75)
+            camNode.look(at: mapPoint(cx, cy, cz))
         }
         SCNTransaction.commit()
     }

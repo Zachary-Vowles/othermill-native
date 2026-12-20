@@ -75,45 +75,52 @@ print("== Flow control ==")
 do {
     var fc = FlowController(arch: .arm)
     checkEqual(fc.canSend("G1 X1 Y1", type: .motion), 0, "ARM: first motion admitted")
-    fc.didSend("G1 X1 Y1", type: .motion)
-    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), -7, "ARM: motion blocked while credits not full")
+    fc.didSend(line: "G1 X1 Y1", wirePayload: "G1 X1 Y1\n", type: .motion)
+    // motion pipelines now: 27 credits left >= floor(8) → still admitted
+    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), 0, "ARM: motion pipelines (credits >= floor)")
     checkEqual(fc.canSend("M3 S10000", type: .gcode), 0, "ARM: gcode flows (credits >= 5)")
+    // drain credits to below the floor → motion blocked
+    for _ in 0..<20 { fc.didSend(line: "G1 X1", wirePayload: "G1 X1\n", type: .motion) }
+    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), -7, "ARM: motion blocked below credit floor")
+    // footer restores a credit per processed line
     _ = fc.processFooter(protocolVersion: 1, status: 0, processedLength: "G1 X1 Y1\n".utf8.count + 1)
-    checkEqual(fc.canSend("G1 X2 Y2", type: .motion), 0, "ARM: credit restored by footer")
+    checkEqual(fc.lineCredits, 8, "ARM: credit restored by footer")
 
     var fc2 = FlowController(arch: .arm)
-    fc2.didSend(String(repeating: "x", count: 1200), type: .gcode)
+    fc2.didSend(line: String(repeating: "x", count: 1200), wirePayload: String(repeating: "x", count: 1201), type: .gcode)
     checkEqual(fc2.canSend("G1 X1", type: .gcode), -1, "ARM: pending-byte cap enforced")
 
     var fc3 = FlowController(arch: .avr)
     checkEqual(fc3.canSend(String(repeating: "a", count: 100), type: .gcode), -2,
                "AVR: blocked while window empty")
-    _ = fc3.processFooter(protocolVersion: 1, status: 0, processedLength: 250)
+    // {"r":{"rx":254}} readback seeds the window
+    fc3.processRXReport(254)
     checkEqual(fc3.canSend(String(repeating: "a", count: 100), type: .gcode), 0,
-               "AVR: admitted after window refill")
-    // window = 250 (< 255): reserve check active → 203 would leave 47 < 52
+               "AVR: admitted after rx readback")
+    // send consumes: 254 - 101 = 153 free; 203 would need 204 → blocked
+    fc3.didSend(line: String(repeating: "a", count: 100), wirePayload: String(repeating: "a", count: 101), type: .gcode)
+    checkEqual(fc3.charWindow, 153, "AVR: window slides down on send")
     checkEqual(fc3.canSend(String(repeating: "a", count: 203), type: .gcode), -2,
-               "AVR: 52-char reserve enforced")
-    checkEqual(fc3.canSend(String(repeating: "a", count: 198), type: .gcode), 0,
+               "AVR: 52-char reserve + window enforced")
+    checkEqual(fc3.canSend(String(repeating: "a", count: 96), type: .gcode), 0,
                "AVR: window-52 exactly admitted")
-    // once the window saturates at 255 the check no longer applies
+    // footer refills by the processed length (+1 terminator)
     _ = fc3.processFooter(protocolVersion: 1, status: 0, processedLength: 101)
-    checkEqual(fc3.canSend(String(repeating: "a", count: 204), type: .gcode), 0,
-               "AVR: saturated window unrestricted")
+    checkEqual(fc3.charWindow, 254, "AVR: window refilled by footer")
 
     var fc4 = FlowController(arch: .arm)
-    fc4.didSend("x", type: .gcode)
+    fc4.didSend(line: "x", wirePayload: "x\n", type: .gcode)
     checkEqual(fc4.canSend("!\n", type: .feedholdRaw), 0, "feedhold always admitted")
 
     var fc5 = FlowController(arch: .arm)
-    fc5.didSend("%", type: .gcode)
+    fc5.didSend(line: "%", wirePayload: "%\n", type: .gcode)
     check(fc5.killFlag, "% line arms kill flag")
     checkEqual(fc5.canSend("G1 X1", type: .gcode), -1, "kill flag blocks sends")
 
     var fc6 = FlowController(arch: .arm)
-    let srLine = "{\"sr\":\"\"}\n"
+    let srLine = "{\"sr\":\"\"}"
     checkEqual(fc6.canSend(srLine, type: .request), 0, "request admitted")
-    fc6.didSend(srLine, type: .request)
+    fc6.didSend(line: srLine, wirePayload: srLine + "\n", type: .request)
     check(fc6.awaitingInitResponse, "request sets init-wait")
     checkEqual(fc6.canSend("G1 X1 Y1", type: .motion), -1, "motion blocked during init-wait")
     _ = fc6.processFooter(protocolVersion: 1, status: 0, processedLength: srLine.utf8.count + 1)
@@ -123,7 +130,12 @@ do {
 print("== Line classification ==")
 checkEqual(MachineController.classify("G1 X10 Y10 F100"), .motion, "G1 = motion")
 checkEqual(MachineController.classify("G0 Z5"), .motion, "G0 = motion")
+checkEqual(MachineController.classify("G53 G0 Z0"), .motion, "G53 G0 = motion")
+checkEqual(MachineController.classify("X10 Y20"), .motion, "modal axis line = motion")
 checkEqual(MachineController.classify("M3 S10000"), .gcode, "M3 = gcode")
+checkEqual(MachineController.classify("G10 L2 P1 X5"), .gcode, "G10 is NOT motion")
+checkEqual(MachineController.classify("G28.2 Z0X0Y0"), .gcode, "G28.2 is NOT motion")
+checkEqual(MachineController.classify("G38.2 Z-10 F100"), .gcode, "G38.2 is NOT motion")
 checkEqual(MachineController.classify("(comment)"), .comment, "paren = comment")
 checkEqual(MachineController.classify(""), .comment, "empty = comment")
 
@@ -139,6 +151,45 @@ do {
     checkEqual(p.streamableLines, ["G1 X10 Y10 F100"], "comments & % stripped from stream")
     checkEqual(p.segments.count, 1, "one motion segment parsed")
     check(!p.segments[0].rapid, "G1 is a cut move")
+}
+
+print("== Adversarial G-code allowlist ==")
+do {
+    let evil = """
+    G1 X10 Y10
+    {"x":{"tm":9999,"vm":50000}}
+    {"estpc":""}
+    M3 S99999
+    G53 G0 Z-55
+    """
+    let p = GCodeParser.parse(evil)
+    check(p.rejected.count == 2, "JSON control lines rejected (\(p.rejected.count))")
+    checkEqual(p.streamableLines.count, 3, "benign lines still streamable")
+    checkEqual(p.maxRequestedRPM, 99999, "overspeed S captured for pre-flight")
+}
+
+print("== Modal + arc parsing ==")
+do {
+    let src = """
+    G0 X0 Y0
+    X10 Y0
+    Y10
+    G3 X20 Y10 I0 J10
+    """
+    let p = GCodeParser.parse(src)
+    check(p.segments.count > 10, "modal moves + arc chords parsed (\(p.segments.count) segments)")
+    check(abs(p.bounds.max.x - 17.071) < 0.05, "arc bounds reach X≈17.07 (got \(p.bounds.max.x))")
+    check(abs(p.bounds.min.x - 0) < 0.01, "bounds start at 0")
+}
+
+print("== Trap-safe number handling ==")
+do {
+    // malformed numbers must not crash or inject 0s
+    let p = GCodeParser.parse("G1 X1.2.3 Y5\n")
+    checkEqual(p.streamableLines.count, 1, "malformed number line still streams (firmware judges)")
+    let words = GCodeParser.tokenize("X1.2.3 Y5")
+    check(!words.contains { $0.0 == "X" }, "malformed X word dropped by tokenizer")
+    check(words.contains { $0.0 == "Y" && $0.1 == 5 }, "valid Y word kept")
 }
 
 print("== VID/PID table ==")

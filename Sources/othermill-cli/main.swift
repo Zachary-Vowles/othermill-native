@@ -64,6 +64,15 @@ func makeController(_ machine: DiscoveredMachine) -> MachineController {
     return c
 }
 
+/// Connects and blocks until the init handshake completes (no arbitrary sleeps).
+func connectAndWaitInit(_ c: MachineController, timeout: Double = 15) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    guard c.connect() else { return false }
+    c.onEventOncePublic("initialized") { done.signal() }
+    _ = done.wait(timeout: .now() + timeout)
+    return true
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else { usage(); exit(0) }
 
@@ -84,8 +93,9 @@ case "list", "--help", "-h":
 case "status":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
-    print("connected — running MachineInit…")
+    print("connecting + MachineInit…")
+    guard connectAndWaitInit(c) else { print("failed to open serial port"); exit(1) }
+    print("initialized — live status follows (Ctrl-C to stop)")
     let wait = Double(arg("--wait") ?? "10") ?? 10
     DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
         c.disconnect()
@@ -97,9 +107,15 @@ case "status":
 case "monitor":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    guard connectAndWaitInit(c) else { print("failed to open serial port"); exit(1) }
     print("monitoring — Ctrl-C to exit")
-    signal(SIGINT) { _ in exit(0) }
+    let sigintSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    sigintSrc.setEventHandler {
+        c.disconnect()
+        exit(0)
+    }
+    sigintSrc.resume()
+    signal(SIGINT, SIG_IGN)
     dispatchMain()
 
 case "jog":
@@ -136,7 +152,7 @@ case "home":
     let c = makeController(machine)
     guard c.connect() else { print("failed to open serial port"); exit(1) }
     DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: 3.0)
+        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         print("homing…")
         do {
             try c.home {
@@ -160,7 +176,7 @@ case "probe":
     let dist = Double(arg("--dist") ?? "-100") ?? -100
     let speed = Double(arg("--speed") ?? "100") ?? 100
     DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: 3.0)
+        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
         c.probeZ(startZ: start, distance: dist, speed: speed) { result in
             switch result {
@@ -180,7 +196,7 @@ case "spindle":
     guard c.connect() else { print("failed to open serial port"); exit(1) }
     let what = args.count > 1 ? args[1] : "off"
     DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: 3.0)
+        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         if let rpm = Int(what) {
             print("spindle on @ \(rpm) rpm")
             do { try c.spindleOn(rpm: rpm) } catch {
@@ -207,7 +223,7 @@ case "send":
     guard c.connect() else { print("failed to open serial port"); exit(1) }
     guard let line = arg("--line") else { print("need --line"); exit(1) }
     DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: 3.0)
+        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         c.runProgram([line]) { result in
             print("send result: \(result)")
             Thread.sleep(forTimeInterval: 1.0)

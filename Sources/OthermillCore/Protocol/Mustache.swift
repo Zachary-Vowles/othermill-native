@@ -26,6 +26,8 @@ public enum Mustache {
         case .string(let s): return s
         case .double(let d):
             // Match the app's practical formatting: up to 3 decimals, no trailing zeros.
+            // Non-finite values must never reach the wire ("nan"/"inf" are invalid JSON/G-code).
+            guard d.isFinite else { return "0" }
             if d == d.rounded(.towardZero) && abs(d) < 1e15 {
                 return String(Int(d))
             }
@@ -79,7 +81,7 @@ public enum Mustache {
 
     /// Returns (name, inverted) when the whole line is a section-open tag.
     private static func sectionOpen(_ line: String) -> (String, Bool)? {
-        let t = line.trimmingCharacters(in: .whitespaces)
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.hasPrefix("{{"), t.hasSuffix("}}") else { return nil }
         let inner = String(t.dropFirst(2).dropLast(2))
         if inner.hasPrefix("#") { return (String(inner.dropFirst()), false) }
@@ -88,22 +90,32 @@ public enum Mustache {
     }
 
     private static func interpolate(_ line: String, _ ctx: Context) -> String {
-        var result = line
-        while let start = result.range(of: "{{") {
-            guard let end = result.range(of: "}}", range: start.upperBound..<result.endIndex) else { break }
-            let key = String(result[start.upperBound..<end.lowerBound])
-                .trimmingCharacters(in: .whitespaces)
-            guard !key.hasPrefix("#"), !key.hasPrefix("^"), !key.hasPrefix("/") else {
-                // stray tag; drop it
-                result.replaceSubrange(start.lowerBound..<end.upperBound, with: "")
-                continue
+        // single pass: substitutions are never re-scanned (no template
+        // injection / expansion DoS via values containing "{{")
+        var result = ""
+        var rest = Substring(line)
+        while let open = rest.range(of: "{{") {
+            result += rest[rest.startIndex..<open.lowerBound]
+            let after = rest[open.upperBound...]
+            guard let close = after.range(of: "}}") else {
+                result += rest[open.lowerBound...]   // unterminated tag: keep verbatim
+                rest = ""
+                break
             }
+            let key = String(after[after.startIndex..<close.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
             let replacement: String
-            if key.isEmpty { replacement = "" }
-            else if let v = lookup(key, ctx) { replacement = valueString(v) }
-            else { replacement = "" }
-            result.replaceSubrange(start.lowerBound..<end.upperBound, with: replacement)
+            if key.isEmpty || key.hasPrefix("#") || key.hasPrefix("^") || key.hasPrefix("/") {
+                replacement = ""                     // stray tag: drop
+            } else if let v = lookup(key, ctx) {
+                replacement = valueString(v)
+            } else {
+                replacement = ""
+            }
+            result += replacement
+            rest = after[close.upperBound...]
         }
+        result += rest
         return result
     }
 }
