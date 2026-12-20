@@ -1,0 +1,207 @@
+import Foundation
+import OthermillCore
+
+let prog = CommandLine.arguments.first ?? "othermill-cli"
+
+func usage() {
+    print("""
+    \(prog) — Othermill Pro serial smoke-test tool (Stage A)
+
+    USAGE:
+      \(prog) list                         Discover connected Othermill machines
+      \(prog) status [--wait <seconds>]    Connect, run MachineInit, print live sr + interlock state
+      \(prog) jog --axis <x|y|z> [--delta <mm>] [--target <mm>]   Single-step jog (safe, gated)
+      \(prog) home                         Run the guided homing program
+      \(prog) probe [--start <mm>] [--dist <mm>] [--speed <mm/min>]  G38.2 Z-probe
+      \(prog) send --line '<json or gcode>'       Raw line (use with care)
+      \(prog) monitor                      Connect and print everything until Ctrl-C
+      \(prog) spindle <rpm|off>            M3 S<rpm> / M5
+
+    Safety: jogs are refused unless homed, idle, interlock closed, no e-stop.
+    """)
+}
+
+func findMachine() throws -> DiscoveredMachine {
+    let machines = MachineDiscovery.machines()
+    guard let m = machines.first else {
+        FileHandle.standardError.write("no Othermill machine found (VID 1D50:606D / 0403:FT230X / 03EB:6124)\n".data(using: .utf8)!)
+        throw CoreError.notFound
+    }
+    for m in machines {
+        let dataPort = m.dataPort ?? "-"
+        print("found: type=\(m.type.rawValue) (\(m.type.label)) control=\(m.controlPort) data=\(dataPort) sn=\(m.serialNumber) name=\(m.productName)")
+    }
+    return machines[0]
+}
+
+func makeController(_ machine: DiscoveredMachine) -> MachineController {
+    let templates = try! NCTemplates()
+    let c = MachineController(machine: machine, templates: templates)
+    c.onLog = { line, received in
+        print(received ? "» \(line)" : "« \(line)")
+    }
+    c.onFlagsChanged = { f in
+        var parts: [String] = []
+        parts.append(f.connected ? "connected" : "disconnected")
+        if f.initializing { parts.append("INITIALIZING") }
+        parts.append(f.homed ? "homed" : "NOT-HOMED")
+        parts.append(f.interlock ? "⚠️  INTERLOCK OPEN (cover)" : "interlock closed")
+        if f.estop { parts.append("🛑 ESTOP") }
+        if f.escRebooting { parts.append("ESC rebooting") }
+        parts.append(f.idle ? "idle" : "moving")
+        print("── " + parts.joined(separator: " │ "))
+    }
+    c.onStatus = { s in
+        print(String(format: "sr: stat=%d mpos=(%.3f, %.3f, %.3f) feed=%.0f spc=%.0f",
+                     s.stat.rawValue, s.mpos.x, s.mpos.y, s.mpos.z, s.feed, s.spindleSpeed))
+    }
+    return c
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let cmd = args.first else { usage(); exit(0) }
+
+func arg(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    return args[i + 1]
+}
+func flag(_ name: String) -> Bool { args.contains(name) }
+
+let semaphore = DispatchSemaphore(value: 0)
+
+switch cmd {
+case "list", "--help", "-h":
+    if cmd == "list" {
+        do { _ = try findMachine(); exit(0) } catch { exit(1) }
+    } else { usage() }
+
+case "status":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    print("connected — running MachineInit…")
+    let wait = Double(arg("--wait") ?? "10") ?? 10
+    DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
+        c.disconnect()
+        semaphore.signal()
+    }
+    semaphore.wait()
+    print("done.")
+
+case "monitor":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    print("monitoring — Ctrl-C to exit")
+    signal(SIGINT) { _ in exit(0) }
+    dispatchMain()
+
+case "jog":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let axis = (arg("--axis") ?? "x").lowercased()
+    guard ["x", "y", "z"].contains(axis) else { print("axis must be x, y or z"); exit(1) }
+    let delta = Double(arg("--delta") ?? "1.0") ?? 1.0
+    let target = arg("--target").flatMap(Double.init)
+    // wait for init + homed, then jog
+    DispatchQueue.global().async {
+        // give init a moment
+        Thread.sleep(forTimeInterval: 3.0)
+        do {
+            if let target {
+                print("jog \(axis) → target \(target)")
+                try c.jog(axis: axis, toTarget: target)
+            } else {
+                print("jog \(axis) by \(delta) mm (single step)")
+                try c.jogIncremental(axis: axis, delta: delta)
+            }
+            Thread.sleep(forTimeInterval: 4.0) // let it move + report
+            c.disconnect()
+        } catch {
+            print("jog refused: \(error)")
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+case "home":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        print("homing…")
+        c.home {
+            print("homing cycle complete (homed flag set)")
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+case "probe":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let start = Double(arg("--start") ?? "-5") ?? -5
+    let dist = Double(arg("--dist") ?? "-100") ?? -100
+    let speed = Double(arg("--speed") ?? "100") ?? 100
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
+        c.probeZ(startZ: start, distance: dist, speed: speed) { result in
+            switch result {
+            case .success(let z): print(String(format: "probe success: Z touch at %.3f (machine coords)", z))
+            case .failure(let e): print("probe failed: \(e)")
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+case "spindle":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    let what = args.count > 1 ? args[1] : "off"
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        if let rpm = Int(what) {
+            print("spindle on @ \(rpm) rpm")
+            c.spindleOn(rpm: rpm)
+            Thread.sleep(forTimeInterval: 3.0)
+            print("spindle off")
+            c.spindleOff()
+        } else {
+            c.spindleOff()
+        }
+        Thread.sleep(forTimeInterval: 1.0)
+        c.disconnect()
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+case "send":
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    guard c.connect() else { print("failed to open serial port"); exit(1) }
+    guard let line = arg("--line") else { print("need --line"); exit(1) }
+    DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 3.0)
+        c.runProgram([line]) { result in
+            print("send result: \(result)")
+            Thread.sleep(forTimeInterval: 1.0)
+            c.disconnect()
+            semaphore.signal()
+        }
+    }
+    semaphore.wait()
+
+default:
+    usage()
+    exit(1)
+}

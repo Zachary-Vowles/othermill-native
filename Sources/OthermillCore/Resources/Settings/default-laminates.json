@@ -1,0 +1,52 @@
+[
+  {
+    "uuid": "211D8AAC-F38A-48CA-B692-7004D3222719",
+    "name": "Single-Sided FR-1",
+    "group": "Circuit Board",
+    "layers": [
+      {
+        "material": "copper",
+        "fixed": 0.1
+      },
+      {
+        "material": "phenolic",
+        "float": 1.44
+      }
+    ],
+    "sizes": [
+      {
+        "name": "Standard",
+        "width": 127,
+        "height": 101.6,
+        "depth": 1.54
+      }
+    ]
+  },
+  {
+    "uuid": "8D174BD6-C35D-4CCA-9A16-32EE5E9C251D",
+    "name": "Double-Sided FR-1",
+    "group": "Circuit Board",
+    "layers": [
+      {
+        "material": "copper",
+        "fixed": 0.1
+      },
+      {
+        "material": "phenolic",
+        "float": 1.44
+      },
+      {
+        "material": "copper",
+        "fixed": 0.1
+      }
+    ],
+    "sizes": [
+      {
+        "name": "Standard",
+        "width": 127,
+        "height": 101.6,
+        "depth": 1.64
+      }
+    ]
+  }
+]

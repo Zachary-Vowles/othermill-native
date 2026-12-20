@@ -1,0 +1,303 @@
+[{
+        "uuid": "B125EF6E-BF97-4B22-8A40-5A58543E1631",
+        "name": "Metal Engraving Bit (80°)",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 38.1, 0, 0],
+            [3.175, 14.3, 0, -1],
+            [3.175, 1.89, 0, 1],
+            [0.127, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+
+    {
+        "uuid": "568EF505-A065-47EC-A5B8-67749709FA49",
+        "name": "PCB Engraving Bit 0.005\"",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [3.175, 5.688, 0, 1],
+            [0.127, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+    {
+        "uuid": "28D612E8-933B-4376-B0B0-7632D992D340",
+        "name": "PCB Engraving Bit 0.003\"",
+        "flutes": "1",
+        "group": "Engraving",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [3.175, 5.688, 0, 1],
+            [0.0762, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V1",
+            "xy_feed_rate": 255,
+            "z_feed_rate": 150,
+            "spindle_speed": 12000,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "V2",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 350,
+            "z_feed_rate": 200,
+            "spindle_speed": 16500,
+            "stepover": 0.5,
+            "pass_depth": 0.25
+        }]
+    },
+
+    {
+        "uuid": "706639E2-1ED3-48BE-A210-64EA9B6CCC90",
+        "name": "1/4in Flat End Mill",
+        "flutes": "3",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [6.35, 38.5, 0, 0],
+            [6.35, 12.5, 0, -1],
+            [6.35, 9.0, 0, 1],
+            [6.35, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "B5D88C4F-4FA2-4D0A-B6C2-1485F3CAB73B",
+        "name": "1/8in Flat End Mill",
+        "flutes": "4",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 38.57, 0, 0],
+            [3.175, 16.0, 0, -1],
+            [3.175, 13.0, 0, 1],
+            [3.175, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1650,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.5
+        }]
+    },
+
+    {
+        "uuid": "3FE64A6F-BFBC-4E48-8D48-9D7195783FDC",
+        "name": "1/16in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [1.5875, 5.09, 0, 1],
+            [1.5875, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1650,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 1.0
+        }]
+    },
+
+    {
+        "uuid": "FFC3953B-A29D-4C22-8263-975B2722ADBC",
+        "name": "1/32in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.79375, 1.5875, 0, 1],
+            [0.79375, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 1500,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.15
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 1100,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.8
+        }]
+    },
+
+    {
+        "uuid": "3381ABD5-760A-4AB8-A220-755161C1B770",
+        "name": "1/64in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.396875, 0.79375, 0, 1],
+            [0.396875, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 381,
+            "z_feed_rate": 381,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.05
+        }, {
+            "millVersion": "Pro",
+            "xy_feed_rate": 688,
+            "z_feed_rate": 381,
+            "spindle_speed": 27500,
+            "stepover": 0.5,
+            "pass_depth": 0.4
+        }]
+    },
+
+    {
+        "uuid": "2C4EDDEC-5D07-40F2-B11C-B21DCCC24887",
+        "name": "1/100in Flat End Mill",
+        "flutes": "2",
+        "group": "Endmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [0.2537, 0.508, 0, 1],
+            [0.2537, 0, 0, 1]
+        ],
+        "params": [{
+            "millVersion": "V2",
+            "xy_feed_rate": 203,
+            "z_feed_rate": 127,
+            "spindle_speed": 16500,
+            "stepover": 0.15,
+            "pass_depth": 0.05
+        }]
+    },
+
+    {
+        "uuid": "B15DB900-5F2D-4EFA-8B15-6D4960BC70A2",
+        "name": "1/8in Ball Mill",
+        "flutes": "2",
+        "group": "Ballmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 16.0, 0, -1],
+            [3.175, 13.0, 0, 1],
+            [3.175, 1.5875, -0.4142, 1],
+            [0, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "2D7982C6-3F93-494A-A58D-1C38BA86F845",
+        "name": "1/16in Ball Mill",
+        "flutes": "2",
+        "group": "Ballmill",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 9.5, 0, -1],
+            [1.5875, 4.8, 0, 1],
+            [1.5875, 0.79375, -0.4142, 1],
+            [0, 0, 0, 1]
+        ]
+    },
+
+    {
+        "uuid": "4F159146-0028-4E45-A0F8-0C2C34ED2C48",
+        "name": "1/8in Diameter Probe",
+        "flutes": "0",
+        "group": "Probe",
+        "conductive": "yes",
+        "profile": [
+            [3.175, 36.5, 0, 0],
+            [3.175, 0.6, 0, 0],
+            [2.270, 0, 0, 0],
+            [2.270, 0, 0, 1]
+        ]
+    }
+]
