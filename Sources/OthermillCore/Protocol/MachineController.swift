@@ -201,6 +201,7 @@ public final class MachineController: @unchecked Sendable {
     /// mutating command reaches the device (review P1-8). Non-TinyG devices
     /// fail init and stay locked out instead of receiving configuration writes.
     public func machineInit() {
+        lock.withLock { safetyTelemetrySeen = false }   // profile may change mid-session (round-4 P1-4)
         updateFlags { $0.initializing = true; $0.idle = true }
 
         // Phase 1: read-only identity interrogation
@@ -902,19 +903,26 @@ public final class MachineController: @unchecked Sendable {
             sendLineRaw("%\n")               // ARM: real-time queue-flush char
         }
         // 3. spindle off RAW after a beat — the delay runs on a halt queue,
-        // NEVER on the serial read thread (usleep there starves telemetry,
-        // review P0-3); the work item is cancellable so a stale halt can never
-        // kill the spindle of a subsequent job (round-2 review P0-1)
-        let haltedPort = port
+        // NEVER on the serial read thread (review P0-3); routed through
+        // sendLineRaw/sendInit so AVR window accounting stays exact
+        // (round-4 P1-1), and the operator retract fires AFTER the M5 lands
+        // so the Z rapid never begins with the spindle still commanded on
+        // (round-4 P1-2). Cancellable: a stale halt can never kill a new job.
+        let wantsRetract = retractZ && {
+            let f = flagsSnapshot()
+            return f.homed && !f.estop && !f.interlock && !f.escRebooting
+        }()
         let haltedMachine = machine
         let halt = DispatchWorkItem { [weak self] in
-            guard let self, self.isConnected else { return }   // skip if gone
-            haltedPort.write(Array("M5\n".utf8))
+            guard let self, self.isConnected else { return }
+            self.sendLineRaw("M5\n")
             if haltedMachine.type == .avrFTDI {
-                // resync the AVR window after the flush
-                haltedPort.write(Array("{\"rx\":\"\"}\r".utf8))
+                self.sendInit("rx")   // resync the AVR window after the flush
             }
             _ = self.lock.withLock { self.haltWork = nil }
+            if wantsRetract {
+                self.enqueue([("G53 G0 Z0", .gcode)])
+            }
         }
         lock.lock()
         haltWork?.cancel()
@@ -930,14 +938,7 @@ public final class MachineController: @unchecked Sendable {
         flow.clearFlowControlState()
         flow.killFlag = false
         lock.unlock()
-        // 5. retract only for operator-initiated cancels on a homed, safe machine
-        if retractZ {
-            let f = flagsSnapshot()
-            if f.homed && !f.estop && !f.interlock && !f.escRebooting {
-                enqueue([("G53 G0 Z0", .gcode)])
-            }
-        }
-        // 6. a tripped machine must be re-homed before further motion (§7.3)
+        // 5. a tripped machine must be re-homed before further motion (§7.3)
         if isSafetyStop(reason) {
             updateFlags { $0.homed = false }
             refreshStatus()

@@ -124,13 +124,18 @@ public enum GCodeParser {
                     rejection = "negative \(word.letter)-word"
                     break
                 }
-                if word.letter == "G", let code = Int(exactly: word.value) {
-                    if !allowedGCodes.contains(code) {
+                if word.letter == "G" || word.letter == "M" {
+                    // fractional G/M codes (G28.2, G38.2, M30.5) are NOT in the
+                    // allowlist — Int(exactly:) failing must reject, not skip
+                    guard let code = Int(exactly: word.value) else {
+                        rejection = "fractional \(word.letter)-word not allowed from a file"
+                        break
+                    }
+                    if word.letter == "G", !allowedGCodes.contains(code) {
                         rejection = "G\(code) is not allowed from a file"
                         break
                     }
-                } else if word.letter == "M", let code = Int(exactly: word.value) {
-                    if !allowedMCodes.contains(code) {
+                    if word.letter == "M", !allowedMCodes.contains(code) {
                         rejection = "M\(code) is not allowed from a file"
                         break
                     }

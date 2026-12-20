@@ -226,6 +226,36 @@ do {
     check(CombinedState.hold.isMoving, "hold counts as moving")
 }
 
+print("== Round 2/3/4 regressions ==")
+do {
+    // degenerate arc rejection (round-2)
+    let degenerate = GCodeParser.parse("G1 X5 Y5\nG2 X10 Y10\n")
+    check(degenerate.rejected.contains { $0.reason.contains("degenerate arc") },
+          "G2 without I/J rejected as degenerate arc")
+    checkEqual(degenerate.segments.count, 1, "preceding G1 still parsed")
+
+    // token-based G20 detection (round-2): comment text must not flip units
+    let g20comment = MachineController.classify("(NOT G20 - METRIC)")
+    checkEqual(g20comment, .comment, "parenthesized G20 text = comment")
+
+    // strict-lexer canonical serialization (round-3): -0 and trailing zeros
+    let t = try NCTemplates()
+    checkEqual(t.jog(axis: "z", pos: -0.0001), [#"{"jogz":0}"#], "-0.0001 → valid JSON 0 (no \"-0.\" artifacts)")
+
+    // allowlist: R/K words and M4 rejected (round-3)
+    let rArc = GCodeParser.parse("G2 X10 Y10 R5")
+    check(rArc.rejected.contains { $0.reason.contains("unexpected word") },
+          "R word rejected from untrusted files")
+    let m4 = GCodeParser.parse("M4 S5000")
+    check(m4.rejected.contains { $0.reason.contains("M4") }, "M4 (CCW) rejected")
+
+    // WCS/protocol injection rejected (round-2)
+    for evil in ["G57 X1", "G10 L2 P2 X5", "G28.3 X0 Y0 Z0", "G53 G0 Z-55", "M0"] {
+        let rp = GCodeParser.parse(evil)
+        check(!rp.rejected.isEmpty, "\(evil) rejected")
+    }
+}
+
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")

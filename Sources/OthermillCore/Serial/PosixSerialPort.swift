@@ -230,7 +230,9 @@ public final class PosixSerialPort: @unchecked Sendable {
         return ok
     }
 
-    /// Drain TX (tcdrain) — used after feedhold/flush markers.
+    /// Drain TX (tcdrain) — synchronous; can block indefinitely on a stalled
+    /// USB CDC device. Prefer drainAsync().
+    @available(*, deprecated, message: "Use drainAsync() — sync tcdrain can hang on stalled CDC")
     public func drain() {
         stateLock.lock()
         let isClosed = closed

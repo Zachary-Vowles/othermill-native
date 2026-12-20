@@ -521,6 +521,7 @@ final class AppModel: ObservableObject {
             proc.standardOutput = pipe
             proc.standardError = pipe
             do {
+                defer { try? FileManager.default.removeItem(at: runDir) }   // no leaks (round-4 P1-3)
                 try proc.run()
                 // drain BEFORE waitUntilExit (pipe deadlock) — bounded at 1 MB
                 // (review round-3 P1-4)

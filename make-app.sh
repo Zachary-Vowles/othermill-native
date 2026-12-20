@@ -40,5 +40,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Ad-hoc + Hardened Runtime: fine for this self-contained build (no third-
+# party plugins). Add a Developer ID identity + entitlements if distributing
+# with external frameworks (round-4 P2-3).
 codesign --force --sign - --options runtime "$APP"
 echo "Built $APP (drag to /Applications or run: open $APP)"
