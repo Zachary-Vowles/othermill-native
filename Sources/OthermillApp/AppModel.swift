@@ -55,6 +55,9 @@ final class AppModel: ObservableObject {
     private let templates: NCTemplates?
     private var sleepActivity: NSObjectProtocol?
 
+    /// Read-only access for the app-terminate halt path (review P2-6).
+    var rawController: MachineController? { controller }
+
     struct LogLine: Identifiable {
         let id = UUID()
         let text: String
@@ -474,13 +477,13 @@ final class AppModel: ObservableObject {
                 return (label, path)
             }
         guard !inputs.isEmpty else { pcbMessage = "choose at least one Gerber/Excellon file"; return }
-        // outDir: absolute, resolved, non-flag (review P1-6.1)
-        let safeOutDir = URL(fileURLWithPath: outDir).standardizedFileURL.path
-        guard !safeOutDir.hasPrefix("-") else {
-            pcbMessage = "output directory looks like a flag — refused"
-            return
-        }
-        try? FileManager.default.createDirectory(atPath: safeOutDir, withIntermediateDirectories: true)
+        // per-run 0700 temp directory: no predictable shared path, no
+        // race-replace hijack of the auto-load (review P1-3)
+        let runDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("othermill-pcb-" + UUID().uuidString)
+        try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let safeOutDir = runDir.path
 
         var args = [
             "--noconfigfile",               // never let a stray millproject hijack settings
@@ -519,13 +522,15 @@ final class AppModel: ObservableObject {
             proc.standardError = pipe
             do {
                 try proc.run()
-                proc.waitUntilExit()
+                // drain BEFORE waitUntilExit — >64 KB of output would deadlock
+                // the pipe otherwise (review P1-6.2)
                 let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                proc.waitUntilExit()
                 let ok = proc.terminationStatus == 0
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.pcbRunning = false
-                    self.pcbMessage = ok ? "Generated G-code in \(safeOutDir)" : "pcb2gcode error:\n" + String(out.suffix(500))
+                    self.pcbMessage = ok ? "Generated G-code (loaded below)" : "pcb2gcode error:\n" + String(out.suffix(500))
                     if ok {
                         // load only .ngc files produced by THIS run (mtime after start)
                         let fm = FileManager.default

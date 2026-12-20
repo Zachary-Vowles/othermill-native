@@ -42,8 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let response = alert.runModal()
             if response == .alertSecondButtonReturn { return .terminateCancel }
         }
-        model.cancelStream()
-        model.disconnect()
+        // halt WITHOUT retract on quit; disconnect synchronously so the port
+        // cannot close before M5 lands (review P2-6)
+        if let c = model.rawController {
+            c.cancel(retractZ: false, reason: .estopActive)
+            c.disconnect()
+        } else {
+            model.disconnect()
+        }
         return .terminateNow
     }
 }

@@ -142,11 +142,13 @@ case "jog":
     let axis = (arg("--axis") ?? "x").lowercased()
     guard ["x", "y", "z"].contains(axis) else { print("axis must be x, y or z"); exit(1) }
     let delta = Double(arg("--delta") ?? "1.0") ?? 1.0
+    guard delta.isFinite else { print("delta must be finite"); exit(1) }
     let target = arg("--target").flatMap(Double.init)
-    // wait for init + homed, then jog
+    if let target, !target.isFinite { print("target must be finite"); exit(1) }
+    // wait for init + homed, then jog (review P1-4: jog never connected)
     DispatchQueue.global().async {
-        // give init a moment
-        Thread.sleep(forTimeInterval: 3.0)
+        guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
+        installSignalHalt(c)
         do {
             if let target {
                 print("jog \(axis) → target \(target)")

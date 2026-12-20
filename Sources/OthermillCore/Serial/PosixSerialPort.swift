@@ -203,9 +203,10 @@ public final class PosixSerialPort: @unchecked Sendable {
             stateLock.unlock()
             guard !closedNow, f >= 0 else { return }
             var remaining = bytes[...]
-            var deadline = Date().addingTimeInterval(2.0)   // never spin forever on EAGAIN
+            var deadline = DispatchTime.now() + .seconds(2)   // monotonic (review P2-2)
+
             while !remaining.isEmpty {
-                if Date() > deadline { return }
+                if DispatchTime.now() > deadline { return }
                 let n = remaining.withContiguousStorageIfAvailable { ptr -> Int in
                     Darwin.write(f, ptr.baseAddress, ptr.count)
                 } ?? -1

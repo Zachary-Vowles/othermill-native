@@ -680,7 +680,7 @@ public final class MachineController: @unchecked Sendable {
                                       "unit", "stat", "coor", "momo", "dist", "home",
                                       "mots", "plan", "line", "path", "frmo", "prbe",
                                       "safe", "estp", "estpc", "spc", "hold", "macs",
-                                      "cycs", "sps", "feed", "vel", "tool"]
+                                      "cycs", "sps", "feed", "vel", "tool", "ilck"]
         for (k, v) in sr where knownKeys.contains(k) {
             if let d = (v as? NSNumber)?.doubleValue, d.isFinite, s.raw.count < 128 {
                 s.raw[k] = d
@@ -881,10 +881,18 @@ public final class MachineController: @unchecked Sendable {
         } else {
             sendLineRaw("%\n")               // ARM: real-time queue-flush char
         }
-        // give the feedhold a beat to land before the flush is followed up
-        usleep(150_000)
-        // 3. spindle off RAW — must never sit in a flow-controlled queue
-        sendLineRaw("M5\n")
+        // 3. spindle off RAW after a beat — the delay runs on a halt queue,
+        // NEVER on the serial read thread (usleep there starves telemetry,
+        // review P0-3); M5 must never sit in a flow-controlled queue
+        let haltedPort = port
+        let haltedMachine = machine
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            haltedPort.write(Array("M5\n".utf8))
+            if haltedMachine.type == .avrFTDI {
+                // resync the AVR window after the flush (review P0-2)
+                haltedPort.write(Array("{\"rx\":\"\"}\r".utf8))
+            }
+        }
         // 4. RX-only flush (never TCIOFLUSH now that halt bytes are gone) +
         // host-side cleanup; dangling completions fail fast
         port.flushRX()
@@ -894,9 +902,6 @@ public final class MachineController: @unchecked Sendable {
         flow.clearFlowControlState()
         flow.killFlag = false
         lock.unlock()
-        if machine.type == .avrFTDI {
-            sendInit("rx")   // re-learn the AVR window after the flush
-        }
         // 5. retract only for operator-initiated cancels on a homed, safe machine
         if retractZ {
             let f = flagsSnapshot()
@@ -1029,8 +1034,7 @@ public final class MachineController: @unchecked Sendable {
         lines.append("G21 G90")       // staging coordinates are millimetres (P1-4.1)
         lines.append(String(format: "G28.3 X%.3f Y%.3f Z%.3f", lims.max.x + 1, lims.max.y + 1, lims.min.z - 1))
         lines.append("G28.2 Z0X0Y0")
-        lines.append("S1200")
-        lines.append("M00")
+        lines.append("M5")            // no staged S word (review P0-1)
         lines.append(contentsOf: templates.refreshStatus)
         enqueue(lines.map { ($0, Self.classify($0)) })
         if let completion {
@@ -1119,6 +1123,9 @@ public final class MachineController: @unchecked Sendable {
         if initFailed { throw CoreError.unsupported("machine identity not confirmed") }
         if !f.homed { throw CoreError.notHomed }
         if !f.idle { throw CoreError.unsupported("machine is moving — wait for idle") }
+        if f.alarmed { throw CoreError.unsupported("machine is in alarm") }
+        let valid = lock.withLock { limitsValid }
+        guard valid else { throw CoreError.unsupported("machine travel limits not loaded yet") }
     }
 
     // MARK: - Jog resume timer (P0-2)

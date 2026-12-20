@@ -112,9 +112,18 @@ public enum GCodeParser {
                 continue
             }
 
-            // word/code allowlist
+            // word/code allowlist (letters enforced here — lexStrict only
+            // validates shape; review P1-1/P1-2)
             var rejection: String?
             for word in canonical {
+                if !allowedLetters.contains(word.letter) {
+                    rejection = "unexpected word '\(word.letter)'"
+                    break
+                }
+                if ["G", "M", "S", "F", "P", "N"].contains(word.letter), word.value < 0 {
+                    rejection = "negative \(word.letter)-word"
+                    break
+                }
                 if word.letter == "G", let code = Int(exactly: word.value) {
                     if !allowedGCodes.contains(code) {
                         rejection = "G\(code) is not allowed from a file"
