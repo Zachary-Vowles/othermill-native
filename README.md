@@ -50,7 +50,7 @@ swift run othermill-cli spindle 8000         # M3 S8000 → M5
 ```
 
 Protocol details (discovery, handshake, `sr` fields, flow control, e-stop/interlock
-semantics) are documented in [`../docs/othermill-protocol.md`](../docs/othermill-protocol.md)
+semantics) are documented in [`docs/othermill-protocol.md`](docs/othermill-protocol.md)
 and summarized in [NOTICE.md](NOTICE.md).
 
 ## Safety model
