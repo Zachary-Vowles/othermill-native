@@ -14,6 +14,9 @@ public struct ParsedProgram: Sendable {
     public var segments: [ToolpathSegment] = []
     public var spindleOnLines: [(line: Int, rpm: Int)] = []
     public var bounds: (min: SIMD3<Double>, max: SIMD3<Double>) = (SIMD3(0, 0, 0), SIMD3(0, 0, 0))
+    /// Round 10 P0-3: a program-end (M2/M30) was seen — everything after it
+    /// is unreachable and refused.
+    public var sawProgramEnd = false
     public var lineCount = 0
     /// Allowlist-checked, canonically re-serialized lines safe to stream.
     public var streamableLines: [String] = []
@@ -222,13 +225,47 @@ public enum GCodeParser {
                 p.maxRequestedRPM = max(p.maxRequestedRPM, rpm)
             }
 
-            // Round 9 P2-4: M2/M30 end-of-program resets modal state on the
-            // firmware — the parser must mirror it or a trailing G20/G91
-            // leaks into the post-program preview.
-            if words.contains(where: { $0.0 == "M" && ($0.1 == 2 || $0.1 == 30) }) {
-                absolute = true
-                mm = true
-                lastMotionMode = nil
+            // Round 10 P0-3: M2/M30 is END OF PROGRAM. Three hazards fixed:
+            // (1) same-line motion ("X500 M30") used to lose its modal
+            // motion mode (reset ran before evaluation) and streamed with
+            // ZERO bounds; (2) mm/absolute were reset although firmware
+            // PRESERVES G20/G21 across M2/M30 — a desync that reads 50.8 mm
+            // as 2 mm; (3) anything after M2/M30 runs under firmware-reset
+            // G54 WCS — unreachable by design, refused wholesale.
+            let hasProgramEnd = words.contains { $0.0 == "M" && ($0.1 == 2 || $0.1 == 30) }
+            let hasMotionOrAxis = words.contains { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) } ||
+                                   words.contains { "XYZIJ".contains($0.0) }
+            if hasProgramEnd, hasMotionOrAxis {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "M2/M30 combined with motion/axis words on one line — ambiguous end-of-program"))
+                continue
+            }
+            if hasProgramEnd {
+                p.streamableLines.append(canonicalLine)
+                lastMotionMode = nil   // motion modal ends; G20/G21 persists (firmware truth)
+                p.sawProgramEnd = true
+                continue
+            }
+            if p.sawProgramEnd {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "lines after M2/M30 are unreachable — firmware resets the work origin (G54)"))
+                continue
+            }
+            // Round 10 P2-1: G4 (dwell) takes a P word only — "G4 X5" would
+            // fall through to the modal motion word and move the preview.
+            if words.contains(where: { $0.0 == "G" && $0.1 == 4 }),
+               words.contains(where: { "XYZIJ".contains($0.0) }) {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "G4 dwell with axis/center words (only P is valid)"))
+                continue
+            }
+            // Round 10 P2-1: multiple M codes on one line have conflicting
+            // semantics (M3 M5 = spin up AND stop?); reject whole line.
+            let mCount = canonical.filter { $0.letter == "M" }.count
+            if mCount > 1 {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "multiple M-codes on one line"))
+                continue
             }
 
             let motionWord = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) }
@@ -280,6 +317,16 @@ public enum GCodeParser {
 
             var arcRejected = false
             if m == 2 || m == 3 {
+                // Round 10 P1-3: I/J offsets are ALWAYS incremental from the
+                // CURRENT physical X/Y (even in G90) — if either axis was
+                // never positioned in absolute mode, the parser's (0,0)
+                // origin is fiction and the bounds are wrong by the real
+                // offset. Require both axes positioned before ANY arc.
+                if !sawAbsoluteAxes.isSuperset(of: ["X", "Y"]) {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "arc before X and Y are absolutely positioned — center offset origin unknown"))
+                    arcRejected = true
+                }
                 // Arc (IJ center form, XY plane): chord-approximate so sweeping
                 // collisions are visible. start == end ⇒ full 360° sweep.
                 // Degenerate arcs (no I/J, or zero radius) are REJECTED rather
@@ -325,6 +372,22 @@ public enum GCodeParser {
                         p.segments.append(ToolpathSegment(from: prev, to: pt,
                                                           rapid: false, line: idx))
                         prev = pt
+                    }
+                    // Round 10 P2-1: chords under-approximate the arc —
+                    // include any cardinal angle (0, 90, 180, 270°) inside
+                    // the sweep exactly, so radial extrema (up to ~0.34 mm
+                    // at r=70) stay inside the reported bounds.
+                    let lo = min(a0, a1)
+                    let hi = max(a0, a1)
+                    var cardinal = lo
+                    while cardinal <= hi {
+                        var pt = center
+                        pt.x += r * cos(cardinal)
+                        pt.y += r * sin(cardinal)
+                        p.segments.append(ToolpathSegment(from: prev, to: pt,
+                                                          rapid: false, line: idx))
+                        prev = pt
+                        cardinal += .pi / 2
                     }
                     // Round 8 P1-1: close the arc AT the endpoint so bounds
                     // always include the target (the interpolated points end

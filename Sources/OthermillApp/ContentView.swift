@@ -151,7 +151,17 @@ struct ContentView: View {
             Text(text).font(.caption.weight(.medium))
             Spacer()
             if model.connected && !model.flags.homed && !model.flags.interlock && !model.flags.estop {
+                // Round 10 P1-6: homing moves every axis — it must respect
+                // the V1/Type-3 telemetry acknowledgment and the same safety
+                // state as the rest of the motion UI.
                 Button("Home Axes Now", action: model.home)
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(!model.flags.idle || model.flags.alarmed || model.flags.initializing ||
+                              !(model.coverTelemetryAvailable || model.v1SafetyAcknowledged))
+            }
+            if model.flags.alarmed && !model.flags.interlock && !model.flags.estop {
+                // Round 10 P2-4: soft-alarm clear path ({"clear":null}).
+                Button("Clear Alarm", action: model.clearAlarm)
                     .buttonStyle(.bordered).controlSize(.small)
             }
         }
@@ -322,7 +332,9 @@ struct ContentView: View {
                     Spacer()
                     Button("Home Axes", action: model.home)
                         .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(!model.connected || !model.flags.idle)
+                        .disabled(!model.connected || !model.flags.idle || model.flags.alarmed ||
+                                  model.flags.initializing || model.flags.interlock || model.flags.estop ||
+                                  !(model.coverTelemetryAvailable || model.v1SafetyAcknowledged))
                 }
 
                 Picker("Step", selection: $model.jogStep) {
@@ -555,7 +567,12 @@ struct ContentView: View {
                         Label("Resume", systemImage: "play.circle")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!model.streaming)
+                    // Round 10 P2-4: a cancel() can leave the machine in
+                    // Hold (planner not confirmed empty) — the operator
+                    // needs a Resume path out of it.
+                    .disabled(!model.streaming &&
+                              !(model.connected && model.status.stat == .hold &&
+                                !model.flags.interlock && !model.flags.estop && !model.flags.alarmed))
                 }
             }
             .padding(6)

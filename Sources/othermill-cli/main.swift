@@ -218,11 +218,12 @@ case "home":
             semaphore.signal()
         }
     }
-    // Round 9 P1-5: a homing alarm or disconnect never fires the
-    // completion — wait bounded instead of hanging forever.
+    // Round 9 P1-5 / Round 10 P2-5: a homing alarm or disconnect never
+    // fires the completion — wait bounded, then HALT before exiting.
     let homeTimeout = Double(arg("--timeout") ?? "120") ?? 120
     if semaphore.wait(timeout: .now() + homeTimeout) == .timedOut {
-        print("home timed out after \(Int(homeTimeout))s — check the machine (alarm? switches?)")
+        print("home timed out after \(Int(homeTimeout))s — halting the machine; check it (alarm? switches?)")
+        c.disconnect()
     }
 
 case "probe":

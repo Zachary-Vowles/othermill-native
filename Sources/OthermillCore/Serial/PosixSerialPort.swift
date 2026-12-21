@@ -242,6 +242,10 @@ public final class PosixSerialPort: @unchecked Sendable {
                 } ?? -1
                 if n > 0 {
                     remaining = remaining.dropFirst(n)
+                } else if n == 0 {
+                    // Round 10 P2-6: a 0-byte write return must not spin the
+                    // CPU for the full 2 s deadline.
+                    usleep(2_000)
                 } else if n < 0 {
                     if errno == EAGAIN || errno == EINTR { usleep(2_000); continue }
                     if errno == ENXIO || errno == EIO || errno == ENODEV {

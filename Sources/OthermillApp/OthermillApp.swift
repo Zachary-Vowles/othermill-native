@@ -37,19 +37,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self, let w = note.object as? NSWindow else { return }
-            guard w === self.trackedWindow else { return }
+            // Round 10 P1-1: log only — applicationShouldTerminate owns the
+            // single synchronous halt (TerminateAfterLastWindowClosed routes
+            // the close through it). An emergencyStop() here would zero
+            // streaming/spindleRunning first and RACE the disconnect().
+            guard let self, let w = note.object as? NSWindow, w === self.trackedWindow else { return }
             guard let model = self.model, model.connected else { return }
-            let active = model.streaming || model.spindleRunning || model.probing || !model.flags.idle
+            let active = model.streaming || model.spindleRunning || model.probing ||
+                !model.flags.idle || model.continuousJogActive
             if active {
-                model.appendLog("-- window closing while a job is active — halting --", received: false)
-                model.emergencyStop()
+                model.appendLog("-- window closing while a job is active — quitting halts the machine --", received: false)
             }
         }
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] note in
+            // Round 10 P1-1: never track panels, sheets or dialogs — closing
+            // an NSOpenPanel must not look like closing the main window.
             guard let self, let w = note.object as? NSWindow else { return }
+            guard !(w is NSPanel), w.sheetParent == nil else { return }
             self.trackedWindow = w
         }
     }
@@ -68,7 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Quitting mid-cut must halt the machine first (review P0-3.4).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, model.connected else { return .terminateNow }
-        if model.streaming || model.spindleRunning || model.probing {
+        // Round 10 P1-1: jogging/homing (idle flag false, continuous jog
+        // active) is an active machine state even when nothing streams.
+        if model.streaming || model.spindleRunning || model.probing ||
+            !model.flags.idle || model.continuousJogActive {
             let alert = NSAlert()
             alert.messageText = "A job appears to be active."
             alert.informativeText = "Quit anyway? The spindle will be stopped and the planner flushed before exit."

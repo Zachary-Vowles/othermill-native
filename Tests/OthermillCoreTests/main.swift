@@ -490,10 +490,18 @@ do {
     check(positionedAll.rejected.isEmpty, "G91 move on positioned axes accepted")
     check(abs(positionedAll.bounds.min.z + 10) < 1e-6, "positioned G91 plunge is bounded (min.z == -10)")
 
-    // P2-4: M2/M30 resets parser modal state — trailing inch words are mm again
-    let m30reset = GCodeParser.parse("G20\nM30\nG1 X1")
-    check(m30reset.rejected.isEmpty, "G20 + M30 + G1 accepted")
-    check(abs(m30reset.bounds.max.x - 1) < 1e-6, "post-M30 words parse as mm (max.x == 1, not 25.4)")
+    // Round 10 P0-3: M2/M30 semantics — same-line motion rejected, lines
+    // after program-end refused, mm PRESERVED (firmware keeps G20/G21).
+    let sameLineEnd = GCodeParser.parse("G1 X0 Y0 Z0 F300\nX500 M30")
+    check(!sameLineEnd.rejected.isEmpty, "'X500 M30' rejected (same-line motion + program end)")
+    check(!sameLineEnd.streamableLines.contains { $0.contains("X500") }, "ambiguous end-of-program line never reaches the wire")
+    let afterEnd = GCodeParser.parse("G20\nM30\nG1 X1")
+    check(afterEnd.rejected.count == 1, "exactly the post-M30 line is rejected")
+    check(afterEnd.rejected.first?.reason.contains("unreachable") == true, "post-M30 rejection names unreachable code")
+    check(afterEnd.streamableLines.contains("M30"), "the M30 line itself still streams")
+    let inchesPreserved = GCodeParser.parse("G20\nG1 X2\nM30")
+    check(inchesPreserved.rejected.isEmpty, "G20 program with M30 at end accepted")
+    check(abs(inchesPreserved.bounds.max.x - 50.8) < 1e-6, "mm NOT reset on M30 (bounds in mm: X2 in == 50.8 mm)")
 }
 print("")
 if failures == 0 {

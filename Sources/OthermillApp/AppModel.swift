@@ -92,6 +92,14 @@ final class AppModel: ObservableObject {
             let active = snapshot.0 &&
                 (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4)
             guard active, let c = self.controller else { return }
+            // Round 10 P0-1: the halt also tears down host-side job state —
+            // clear the UI flags so a wake-up cannot silently resume into
+            // the (flushed) job.
+            self.streaming = false
+            self.spindleRunning = false
+            self.probing = false
+            self.continuousJogActive = false
+            self.updateSleepLock()
             c.emergencyHaltSync()   // raw bytes on the wire before returning
         }
     }
@@ -142,7 +150,10 @@ final class AppModel: ObservableObject {
                 self?.connected = false
                 self?.spindleRunning = false
                 self?.streaming = false
-                self?.v1SafetyAcknowledged = false   // Round 8 P0-4: re-acknowledge per session
+                self?.probing = false                 // Round 10 P2-2
+                self?.continuousJogActive = false     // Round 10 P2-2
+                self?.lastProbeZ = nil                // Round 10 P2-2: stale probe height must not survive
+                self?.v1SafetyAcknowledged = false    // Round 8 P0-4: re-acknowledge per session
                 self?.updateSleepLock()   // release the assertion (review P2-3)
                 self?.appendLog("-- disconnected: \(reason) --", received: false)
             }
@@ -158,13 +169,16 @@ final class AppModel: ObservableObject {
         controller?.disconnect()
         connected = false
         spindleRunning = false
-        // Round 9 P1-4: a manual disconnect must reset the same state the
-        // onDisconnected handler does — otherwise a V1 ack leaks across
-        // reconnects and stale flags keep UI controls mislatched.
+        // Round 9 P1-4 / Round 10 P2-2: a manual disconnect must reset the
+        // same state the onDisconnected handler does — otherwise a V1 ack
+        // leaks across reconnects, flags go stale, and a probe height from
+        // the PREVIOUS setup gets applied after a tool swap.
         streaming = false
         probing = false
         continuousJogActive = false
         v1SafetyAcknowledged = false
+        lastProbeZ = nil
+        status = StatusReport()
         updateSleepLock()
         appendLog("-- disconnected --", received: false)
     }
@@ -253,7 +267,12 @@ final class AppModel: ObservableObject {
     }
 
     func zeroAxis(_ axis: String) {
-        guard connected, flags.idle, !flags.isMovingFlag, let c = controller else { return }
+        // Round 10 P2-4: zeroing writes a work origin — never while a job
+        // streams or a probe runs, and never on an un-homed machine (the
+        // DRO reads machine coords then).
+        guard connected, flags.idle, !flags.isMovingFlag, !streaming, !probing,
+              flags.homed, !flags.alarmed, !flags.interlock, !flags.estop,
+              let c = controller else { return }
         let m = status.mpos
         switch axis.lowercased() {
         case "x": c.setWorkOrigin(coord: activeCoordSystem, x: m.x, y: nil, z: nil)
@@ -265,7 +284,9 @@ final class AppModel: ObservableObject {
     }
 
     func zeroXY() {
-        guard connected, flags.idle, !flags.isMovingFlag, let c = controller else { return }
+        guard connected, flags.idle, !flags.isMovingFlag, !streaming, !probing,
+              flags.homed, !flags.alarmed, !flags.interlock, !flags.estop,
+              let c = controller else { return }
         c.setWorkOrigin(coord: activeCoordSystem, x: status.mpos.x, y: status.mpos.y, z: nil)
         c.refreshStatus()
     }
@@ -353,6 +374,13 @@ final class AppModel: ObservableObject {
 
     func home() {
         guard let c = controller else { return }
+        // Round 10 P1-6: homing moves ALL axes — on Type 1/3 machines with
+        // no cover/E-stop telemetry it must respect the operator ack just
+        // like every other motion.
+        guard coverTelemetryAvailable || v1SafetyAcknowledged else {
+            appendLog("home blocked: acknowledge the missing-telemetry warning first", received: false)
+            return
+        }
         do {
             try c.home { [weak self] in
                 Task { @MainActor in
@@ -366,11 +394,27 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Round 10 P2-4: soft-alarm clear ({"clear":null}) — operator path
+    /// after fixing the alarm cause; re-home is still required afterwards.
+    func clearAlarm() {
+        guard let c = controller else { return }
+        do {
+            try c.clearAlarm()
+            appendLog("alarm cleared — re-home before any motion", received: false)
+        } catch {
+            appendLog("clear refused: \(error)", received: false)
+        }
+    }
+
     func probeZ() {
         guard motionAllowed, let c = controller else { return }
         probing = true
         updateSleepLock()
-        c.probeZ(startZ: probeStartZ, distance: probeDistance, speed: probeSpeed) { [weak self] result in
+        // Round 10 P2-5: the default -50 mm travel fails out-of-the-box on
+        // a 35 mm Z envelope — clamp to the loaded limits.
+        let limsMinZ = limits.min.z
+        let clampedDistance = max(probeDistance, limsMinZ - probeStartZ + 1.0)
+        c.probeZ(startZ: probeStartZ, distance: clampedDistance, speed: probeSpeed) { [weak self] result in
             Task { @MainActor in
                 self?.probing = false
                 self?.updateSleepLock()
@@ -599,7 +643,9 @@ final class AppModel: ObservableObject {
         // filesystems (HFS+/exFAT) and runs no longer mix outputs.
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
-        let runDir = safeOutDir + "/" + stamp.string(from: Date()) + "-pcb"
+        // Round 10 P2-5: UUID suffix — two runs in the same second no longer
+        // collide into one directory.
+        let runDir = safeOutDir + "/" + stamp.string(from: Date()) + "-" + UUID().uuidString.prefix(6) + "-pcb"
         do {
             try outFM.createDirectory(atPath: runDir, withIntermediateDirectories: true,
                                       attributes: [.posixPermissions: 0o755])
@@ -666,6 +712,9 @@ final class AppModel: ObservableObject {
                 }
                 if collected.count >= 1_000_000 {
                     proc.terminate()   // pathological output — stop the tool
+                    // Round 10 P2-5: close the read end BEFORE waitUntilExit —
+                    // a full pipe with no reader deadlocks waitUntilExit.
+                    try? h.close()
                 }
                 let out = String(data: collected, encoding: .utf8) ?? ""
                 proc.waitUntilExit()
@@ -688,14 +737,19 @@ final class AppModel: ObservableObject {
                             self.pcbMessage = "pcb2gcode reported success but produced no .ngc files in \(runDir)"
                         } else {
                             let names = produced.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
-                            if let newest = produced.first,
-                               (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
-                               let text = try? String(contentsOfFile: newest, encoding: .utf8) {
-                                self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
+                            // Round 10 P2-5: load front.ngc FIRST if present
+                            // (the isolation pass is the primary job) and NAME
+                            // the loaded file — alphabetical .first is not
+                            // necessarily the most relevant output.
+                            let primary = produced.first { $0.hasSuffix("/front.ngc") } ?? produced.first!
+                            let loadedName = (primary as NSString).lastPathComponent
+                            if (try? URL(fileURLWithPath: primary).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
+                               let text = try? String(contentsOfFile: primary, encoding: .utf8) {
+                                self.loadGCode(text: text, name: loadedName)
                             }
                             self.pcbMessage = produced.count > 1
-                                ? "Generated \(produced.count) G-code files: \(names)\nLoaded the newest — ALL are kept in \(runDir)"
-                                : "Generated G-code (loaded below; kept in \(runDir))"
+                                ? "Generated \(produced.count) G-code files: \(names)\nLoaded \(loadedName) — ALL are kept in \(runDir)"
+                                : "Generated \(loadedName) (loaded below; kept in \(runDir))"
                         }
                     }
                 }
