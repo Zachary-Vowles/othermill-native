@@ -95,10 +95,13 @@ public final class MachineController: @unchecked Sendable {
     /// stopJogNow). A hard-coded 28 deadlocks Hold exit on 24-slot
     /// firmware; a bootstrapped max(1, observedMaxQR) declared "empty" on
     /// any qr >= 1 and resumed into buffered motion.
+    private var lastRawQR = 0
+    /// Round 11 P1-2: the pool size comes from the UNCLAMPED qr (FlowController
+    /// caps lineCredits at 28 — a 32-slot build reporting 28 free with 4
+    /// buffered moves must NOT read as "empty").
     private func plannerEmptyThreshold() -> Int {
         lock.withLock {
-            observedMaxQR >= 16 ? min(FlowController.plannerCredits, observedMaxQR)
-                                : FlowController.plannerCredits
+            observedMaxQR >= 16 ? observedMaxQR : FlowController.plannerCredits
         }
     }
 
@@ -339,7 +342,7 @@ public final class MachineController: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.12)
                 let threshold = plannerEmptyThreshold()
                 let empty = lock.withLock { qrResponseEpoch > startQr &&
-                                            flow.lineCredits >= threshold }
+                                            lastRawQR >= threshold }
                 if empty { sendLineRaw("~\n"); break }
             }
         }
@@ -436,6 +439,11 @@ public final class MachineController: @unchecked Sendable {
         // deviation must be confirmed on hardware first (issue 19).
         let g2 = machine.type == .armOpenMoko
         var initLines = templates.machineInit(g2: g2)
+        // Round 11 P1-1: {"qr":""} REQUEST lines are poll probes, not cascade
+        // steps — their responses are excluded from the pendingInitLines
+        // countdown, so the count must exclude the requests too (a mismatch
+        // stalled init for the full 20 s deadline on every connect).
+        let qrProbeCount = initLines.filter { $0.contains("\"qr\"") }.count
         // Round 9 P1-7: NEVER write Bantam kinematics (ja=1000000, mt=600)
         // to a board whose firmware build is outside the known Othermill
         // range — the shared VID/PIDs make stock TinyG v2 / Arduino Due
@@ -460,7 +468,7 @@ public final class MachineController: @unchecked Sendable {
         initLines += templates.requestSettings
 
         lock.lock()
-        pendingInitLines = initLines.count
+        pendingInitLines = initLines.count - qrProbeCount
         queuedSettingsLines = true
         initPhase = .runningCascade
         lock.unlock()
@@ -601,11 +609,11 @@ public final class MachineController: @unchecked Sendable {
                 activeOperation == .none ? "job already streaming" : "operation \(activeOperation) is active")))
             return
         }
-        // Modal enforcement: ALWAYS start in metric + absolute — the preview
-        // parser also starts in mm, so hardware and preview stay consistent;
-        // an explicit G20 inside the file switches units at that exact line
-        // (round-3 review P1-1)
-        var program: [String] = ["G21 G90"]
+        // Modal enforcement: ALWAYS start in metric + absolute with canned
+        // cycles cancelled — the preview parser starts mm/absolute with no
+        // motion mode, so hardware and preview stay consistent (Round 11
+        // P1-3: the parser rejects bare axis words with no motion mode).
+        var program: [String] = ["G21 G90 G80"]
         program += lines
         program.append("M5")   // never leave the spindle spinning after a job
         program.append("G90")
@@ -677,7 +685,7 @@ public final class MachineController: @unchecked Sendable {
             if sessionClosing { lock.unlock(); return nil }
             // Abort immediately if a safety interlock trips mid-stream (§7.3)
             if streaming, !flow.killFlag,
-               _flags.interlock || _flags.estop || _flags.escRebooting {
+               _flags.interlock || _flags.estop || _flags.escRebooting || _flags.alarmed {
                 streaming = false
                 let finished = streamFinished
                 streamFinished = nil
@@ -916,10 +924,16 @@ public final class MachineController: @unchecked Sendable {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
             qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
+            lastRawQR = qr          // Round 11 P1-2: UNCLAMPED (FlowController caps lineCredits at 28)
             // Round 11 P0-1: only a quiescent reading reveals the true pool
             // size — mid-cut readings (partially full planner) would let a
             // later halt test pass against 2 buffered moves.
-            if status.stat == .ready || status.stat == .stop || status.stat == .end, !streaming {
+            // Round 11 P1-4: only a FULLY quiescent reading reveals the
+            // pool size — a tail drain (pending completion) or a claimed
+            // operation can report a partially-full planner.
+            let quiescent = _status.stat == .ready || _status.stat == .stop || _status.stat == .end
+            if quiescent, !streaming, pendingStreamCompletion == nil,
+               activeOperation == .none, queue.isEmpty {
                 observedMaxQR = max(observedMaxQR, qr)
             }
             lock.unlock()
@@ -1021,7 +1035,13 @@ public final class MachineController: @unchecked Sendable {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
             qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
-            if status.stat == .ready || status.stat == .stop || status.stat == .end, !streaming {
+            lastRawQR = qr          // Round 11 P1-2: UNCLAMPED (FlowController caps lineCredits at 28)
+            // Round 11 P1-4: only a FULLY quiescent reading reveals the
+            // pool size — a tail drain (pending completion) or a claimed
+            // operation can report a partially-full planner.
+            let quiescent = _status.stat == .ready || _status.stat == .stop || _status.stat == .end
+            if quiescent, !streaming, pendingStreamCompletion == nil,
+               activeOperation == .none, queue.isEmpty {
                 observedMaxQR = max(observedMaxQR, qr)
             }
             lock.unlock()
@@ -1110,10 +1130,18 @@ public final class MachineController: @unchecked Sendable {
         var newFlags = _flags
         // "idle" ONLY in truly quiescent states — .alarm/.shutdown/.initializing
         // must hold the lockouts (review P0-4.4)
+        var statAlarmTrip = false
         if let st = J.int(sr, "stat", in: 0...255) {
             let combined = CombinedState(rawValue: st) ?? .initializing
             newFlags.idle = (combined == .ready || combined == .stop || combined == .end)
             newFlags.alarmed = (combined == .alarm || combined == .shutdown)
+            // Round 11 P1-5: a fresh .alarm/.shutdown is a SAFETY TRIP —
+            // queued moves kept streaming into an alarmed machine, homed
+            // stayed true, and a manually started spindle kept spinning.
+            if newFlags.alarmed, !oldFlags.alarmed {
+                statAlarmTrip = true
+                newFlags.homed = false
+            }
         }
         if let home = J.number(sr, "home") {
             newFlags.homed = (home != 0)
@@ -1184,6 +1212,7 @@ public final class MachineController: @unchecked Sendable {
             updateFlags { $0.interlock = open }
             if open && !oldFlags.interlock { safetyTrip = true }
         }
+        if statAlarmTrip { safetyTrip = true }   // Round 11 P1-5: alarm stat = safety trip
         if sr["safe"] != nil, let safe = J.number(sr, "safe"),
            let bits = Int(exactly: safe.rounded(.towardZero)) {
             let open = (bits & 0x1) != 0          // interlock OPEN
@@ -1247,6 +1276,7 @@ public final class MachineController: @unchecked Sendable {
                 let wasInitializing = flagsSnapshot().initializing
                 flushJobQueue(reason: .safetyStop)
                 port.flushRX()   // Round 10 P1-5: NEVER flush TX — the halt bytes just written live there
+                _ = sendLineRaw("M5\n")   // Round 11 P1-5: the e-stop does NOT stop the spindle by itself
                 lock.lock()
                 flow.clearFlowControlState()
                 lock.unlock()
@@ -1319,14 +1349,19 @@ public final class MachineController: @unchecked Sendable {
         // completion lives in probeSettleCompletion from here on, so
         // cancel()/estop/disconnect (failAllPending) can still fail it —
         // and a superseded probe can never complete (gen guard).
+        // Round 11 P1-6: srEpoch baseline captured AFTER the enqueue and
+        // BEFORE the async settle — a retract that completes before the
+        // settle starts must still count as observed.
+        let baselineSrEpoch = lock.withLock { srEpoch }
         let settle = DispatchWorkItem { [weak self] in
             guard let self else { return }
             // Round 11 P1-4: require a status report that arrived AFTER the
             // retract was queued (srEpoch) and a fully drained wire —
             // otherwise the settle passed at t≈0 ms while G53 G0 Z still ran.
-            let baselineSrEpoch = self.lock.withLock { self.srEpoch }
             var settled = false
-            for _ in 0..<60 {                        // ≤6 s; retract is ≤2 mm
+            // Round 11 P1-6: sized to the retract travel (≤30 s) — a fixed
+            // 6 s released .probing mid-retreat on slower Z moves.
+            for _ in 0..<300 {
                 if self.lock.withLock({ self.probeGeneration }) != gen { return }
                 if !self.isConnected { break }       // link gone: report failure below
                 let (queueEmpty, pending, srNow) = self.lock.withLock {
@@ -1449,7 +1484,7 @@ public final class MachineController: @unchecked Sendable {
             sendInit("qr")
             Thread.sleep(forTimeInterval: 0.12)
             let empty = lock.withLock { qrResponseEpoch > startQr &&
-                                        flow.lineCredits >= threshold }
+                                        lastRawQR >= threshold }
             if empty {
                 _ = sendLineRaw("~\n")               // nothing buffered: safe
                 break
@@ -1470,6 +1505,9 @@ public final class MachineController: @unchecked Sendable {
         guard !f.interlock else { throw CoreError.interlockOpen }
         guard !f.estop else { throw CoreError.estopActive }
         sendLineRaw("{\"clear\":null}\n")
+        // Round 11 P1-5: the alarm corrupted step coordinates — motion stays
+        // locked until a fresh homing cycle.
+        updateFlags { $0.homed = false }
         refreshStatus()
     }
 
@@ -1655,7 +1693,7 @@ public final class MachineController: @unchecked Sendable {
                 guard haltStepValid(epoch) else { return }
                 let threshold = plannerEmptyThreshold()
                 if lock.withLock({ qrResponseEpoch > startQrEpoch &&
-                                   flow.lineCredits >= threshold }) {
+                                   lastRawQR >= threshold }) {
                     plannerEmpty = true
                     break
                 }
@@ -1755,7 +1793,7 @@ public final class MachineController: @unchecked Sendable {
         // bracket cache — a bad coord silently overwrites safety-relevant
         // offsets, and a non-finite value serializes as 0.
         guard (1...6).contains(coord) else {
-            log("setWorkOrigin refused: coord \(coord) outside G55…G59", received: false)
+            log("setWorkOrigin refused: coord \(coord) outside G54…G59", received: false)
             return
         }
         guard [x, y, z].allSatisfy({ $0.map { $0.isFinite } ?? true }) else {
@@ -1767,8 +1805,13 @@ public final class MachineController: @unchecked Sendable {
         enqueue(lines.map { ($0, LineType.gcode) })
     }
 
-    /// Set cached tool offset (G55 C, §6.3).
+    /// Set cached tool offset (G55 C, §6.3). Round 11 P2-3: a non-finite
+    /// offset silently serializes as 0 via the Mustache template — refuse.
     public func setToolOffset(_ offset: Double) {
+        guard offset.isFinite else {
+            log("setToolOffset refused: non-finite offset", received: false)
+            return
+        }
         enqueue(templates.setCachedToolOffset(offset).map { ($0, LineType.gcode) })
     }
 
@@ -2179,7 +2222,7 @@ public final class MachineController: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.12)
                 let threshold = self.plannerEmptyThreshold()
                 if self.lock.withLock({ self.qrResponseEpoch > startQr &&
-                                        self.flow.lineCredits >= threshold }) {
+                                        self.lastRawQR >= threshold }) {
                     plannerEmpty = true
                     break
                 }

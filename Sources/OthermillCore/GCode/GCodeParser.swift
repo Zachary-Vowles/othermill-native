@@ -199,6 +199,9 @@ public enum GCodeParser {
                 continue
             }
 
+            // Round 11 P1-3: G80 cancels the modal motion mode (firmware
+            // truth) — a following bare axis word is meaningless.
+            if words.contains(where: { $0.0 == "G" && $0.1 == 80 }) { lastMotionMode = nil }
             if words.contains(where: { $0.0 == "G" && $0.1 == 90 }) { absolute = true }
             if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) {
                 // incremental mode before any absolute positioning move: the
@@ -278,6 +281,15 @@ public enum GCodeParser {
             let hasArcCenter = (motion == 2 || motion == 3) &&
                 words.contains { $0.0 == "I" || $0.0 == "J" }
             guard let m = motion, hasAxis || hasArcCenter else {
+                // Round 11 P1-3: axis/center words with NO modal motion mode
+                // ("X500" as the first line, or after M30/G80) stream straight
+                // into the firmware's retained modal state — the parser can
+                // neither bound nor preview them. Refuse.
+                if hasAxis || words.contains(where: { $0.0 == "I" || $0.0 == "J" }) {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "axis/center words with no motion mode in effect (G0–G3 required first)"))
+                    continue
+                }
                 p.streamableLines.append(canonicalLine)   // non-motion line: stream unchanged
                 continue
             }
@@ -443,7 +455,9 @@ public enum GCodeParser {
         var wireString: String {
             let v = (value == 0 || value == -0.0) ? 0.0 : value   // normalize -0
             if v == v.rounded(.towardZero) && abs(v) < 1e15 {
-                return "\(letter)\(Int(v))"
+                // Round 11 P2-9: -0.00001 truncates to -0 → "X-0" on the wire.
+                let iv = Int(v) == 0 ? 0 : Int(v)
+                return "\(letter)\(iv)"
             }
             return "\(letter)" + String(format: "%.4f", v)
                        .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)

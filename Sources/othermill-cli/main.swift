@@ -188,9 +188,14 @@ case "jog":
                 print("jog \(axis) by \(delta) mm (single step)")
                 try c.jogIncremental(axis: axis, delta: delta)
             }
-            // Round 11 P2-4: wait for the machine to go IDLE (bounded) — a
-            // fixed 4 s sleep disconnected mid-move on long jogs.
+            // Round 11 P2-4/P1-7: wait for the move to START (stat lags the
+            // enqueue by up to one sr period) then for it to END (bounded).
             var waited = 0.0
+            while !c.status.stat.isMoving, waited < 2.0 {
+                Thread.sleep(forTimeInterval: 0.1)
+                waited += 0.1
+            }
+            waited = 0.0
             while c.status.stat.isMoving, waited < 30 {
                 Thread.sleep(forTimeInterval: 0.2)
                 waited += 0.2

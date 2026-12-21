@@ -563,6 +563,11 @@ final class AppModel: ObservableObject {
         let c = controller
         streaming = false
         spindleRunning = false
+        // Round 11 P2-5: the sleep assertion must not outlive the emergency
+        // stop, and a probe in flight is aborted with the job.
+        continuousJogActive = false
+        probing = false
+        lastProbeZ = nil
         updateSleepLock()
         Task.detached(priority: .userInitiated) {
             c?.cancel(retractZ: false, reason: .safetyStop)

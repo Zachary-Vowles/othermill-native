@@ -474,6 +474,20 @@ do {
         check(lib.tools.contains { $0.isMillable }, "at least one millable tool remains")
     }
 }
+print("== Round 12 (round-4 audit: signed zero, modal bypass) regressions ==")
+do {
+    // P1-3: bare axis words with NO modal motion mode are refused (they
+    // stream straight into the firmware's retained modal state, unbounded).
+    let naked = GCodeParser.parse("X500 Y500 Z-50")
+    check(!naked.rejected.isEmpty, "bare axis words with no motion mode rejected")
+    check(naked.streamableLines.isEmpty, "unmodal'd axis line never reaches the wire")
+    let afterM30 = GCodeParser.parse("G0 X0 Y0\nM30\nX500")
+    check(!afterM30.rejected.isEmpty, "axis words after M30 rejected (unreachable)")
+    // G80 cancels the modal motion mode (firmware truth)
+    let g80 = GCodeParser.parse("G0 X0 Y0\nG80\nX10")
+    check(!g80.rejected.isEmpty, "axis words after G80 rejected (motion mode cancelled)")
+}
+print("")
 print("== Round 11 (round-3 audit: signed zero, observedMaxQR semantics) regressions ==")
 do {
     // P0-4: IEEE-754 signed zero must not collapse a full-circle sweep —
