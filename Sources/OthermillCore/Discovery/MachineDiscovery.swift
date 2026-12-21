@@ -188,11 +188,14 @@ public enum MachineDiscovery {
                                                   dataPort: nil, serialNumber: b.serial,
                                                   productName: b.name, locationID: b.location))
             case .armOpenMoko:
-                // lowest interface = control, next = data (dual-CDC pairing,
-                // review P1-1); a single port still yields a usable machine
-                let sorted = b.ports.sorted { $0.iface < $1.iface }
-                guard let control = sorted.first?.path else { continue }
-                let data = sorted.count > 1 ? sorted[1].path : nil
+                // Dual-CDC composite: control = interface 0, data = the other
+                // interface. A SINGLE visible port may be the data interface
+                // (enumeration race at plug-in) — never bind it as the control
+                // port (issue 19): skip until both interfaces are present.
+                guard b.ports.count >= 2,
+                      let control = b.ports.first(where: { $0.iface == 0 })?.path else { continue }
+                let data = b.ports.filter { $0.iface != 0 }
+                    .min(by: { $0.iface < $1.iface })?.path
                 machines.append(DiscoveredMachine(type: b.type, controlPort: control,
                                                   dataPort: data, serialNumber: b.serial,
                                                   productName: b.name, locationID: b.location))

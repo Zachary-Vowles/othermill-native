@@ -81,6 +81,9 @@ public struct StatusReport: Sendable {
     /// Spindle CONTROL state from `sr.spc` (0 = off, 1 = CW, 2 = CCW) — nil
     /// when the profile omits it (review P1-5).
     public var spindleState: Int?
+    /// Active WCS from `sr.coor` (1–6 → G54–G59, 0 = G53) — parsed BOUNDED so
+    /// a corrupted frame can never reach an `Int(...)` conversion (issue 15).
+    public var coordSystem: Int = 1
     public var homedFlags: UInt = 0
     public var raw: [String: Double] = [:]
     public init() {}

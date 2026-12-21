@@ -92,6 +92,17 @@ func installSignalHalt(_ c: MachineController) {
     src.resume()
 }
 
+/// Keep the Mac awake during motion/spindle commands (issue 21) — a sleeping
+/// Mac mid-cut is a fire/broken-tool hazard.
+func beginSleepAssertion() -> NSObjectProtocol {
+    ProcessInfo.processInfo.beginActivity(
+        options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+        reason: "othermill-cli motion")
+}
+func endSleepAssertion(_ a: NSObjectProtocol) {
+    ProcessInfo.processInfo.endActivity(a)
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else { usage(); exit(0) }
 
@@ -151,6 +162,8 @@ case "jog":
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
         installSignalHalt(c)
+        let sleepActivity = beginSleepAssertion()
+        defer { endSleepAssertion(sleepActivity) }
         do {
             if let target {
                 print("jog \(axis) → target \(target)")
@@ -174,6 +187,8 @@ case "home":
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
         installSignalHalt(c)
+        let sleepActivity = beginSleepAssertion()
+        defer { endSleepAssertion(sleepActivity) }
         print("homing…")
         do {
             try c.home {
@@ -203,6 +218,8 @@ case "probe":
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
         installSignalHalt(c)
+        let sleepActivity = beginSleepAssertion()
+        defer { endSleepAssertion(sleepActivity) }
         print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
         c.probeZ(startZ: start, distance: dist, speed: speed) { result in
             switch result {
@@ -226,6 +243,8 @@ case "spindle":
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         installSignalHalt(c)
+        let sleepActivity = beginSleepAssertion()
+        defer { endSleepAssertion(sleepActivity) }
         if let rpm = Int(what) {
             print("spindle on @ \(rpm) rpm")
             do { try c.spindleOn(rpm: rpm) } catch {
@@ -269,9 +288,23 @@ case "send":
         guard !parsed.streamableLines.isEmpty else {
             print("refused: nothing streamable"); exit(1)
         }
+        // travel-limit bounds check (issue 20): bounds are relative to the
+        // current work origin, assumed zero for a raw single-line send
+        if c.limitsValid {
+            let lims = c.limits
+            let (bmin, bmax) = (parsed.bounds.min, parsed.bounds.max)
+            if bmax.x > lims.max.x || bmin.x < lims.min.x ||
+               bmax.y > lims.max.y || bmin.y < lims.min.y ||
+               bmax.z > lims.max.z || bmin.z < lims.min.z {
+                print(String(format: "refused: toolpath bounds exceed machine travel (X %.1f…%.1f, Y %.1f…%.1f, Z %.1f…%.1f) — pass --unsafe to override",
+                             bmin.x, bmax.x, bmin.y, bmax.y, bmin.z, bmax.z))
+                exit(1)
+            }
+        }
         // stream the canonical re-serialized line, never the raw input
         line = parsed.streamableLines.joined(separator: "\n")
     }
+    let sendSleep = beginSleepAssertion()
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
         installSignalHalt(c)
@@ -279,6 +312,7 @@ case "send":
             print("send result: \(result)")
             Thread.sleep(forTimeInterval: 1.0)
             c.disconnect()
+            endSleepAssertion(sendSleep)
             semaphore.signal()
         }
     }

@@ -41,7 +41,10 @@ public enum GCodeParser {
     /// Strict allowlist for untrusted programs (review P0-5.2): WCS codes and
     /// secondary planes removed — a downloaded file has no business switching
     /// coordinate systems or planes, and bracket caches live in G57/G58.
-    static let allowedGCodes: Set<Int> = [0, 1, 2, 3, 4, 20, 21, 40, 49, 80, 90, 91, 94]
+    // G17 (XY plane — the plane this parser models) and G61 (exact path mode)
+    // are accepted as explicit no-op confirmations so standard CAM output
+    // (pcb2gcode) streams without manual edits (issue 20)
+    static let allowedGCodes: Set<Int> = [0, 1, 2, 3, 4, 17, 20, 21, 40, 49, 61, 80, 90, 91, 94]
     static let allowedMCodes: Set<Int> = [2, 3, 5, 30]   // M4 (CCW) rejected
     static let allowedLetters: Set<Character> = ["G", "M", "X", "Y", "Z", "I", "J", "F", "S", "P", "N"]
 

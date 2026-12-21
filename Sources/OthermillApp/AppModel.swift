@@ -199,7 +199,9 @@ final class AppModel: ObservableObject {
     /// Active WCS from `sr.coor` (1–6 → G54–G59). coor==0 (G53) falls back to
     /// G55 — Bantam's standard work-offset convention.
     var activeCoordSystem: Int {
-        let c = Int(status.raw["coor"] ?? 1)
+        // typed + bounded at parse time — a corrupted `{"sr":{"coor":1e20}}`
+        // frame must never reach an Int() conversion (issue 15)
+        let c = status.coordSystem
         return (1...6).contains(c) ? c : 2
     }
 
@@ -453,6 +455,7 @@ final class AppModel: ObservableObject {
         appendLog("-- cancel: feedhold, flush, spindle off (+ retract if safe) --", received: false)
         let c = controller
         streaming = false
+        spindleRunning = false   // profiles without spc/sps must not latch (issue 21)
         updateSleepLock()
         Task.detached(priority: .userInitiated) {
             c?.cancel(retractZ: true, reason: .estopActive)
@@ -477,13 +480,29 @@ final class AppModel: ObservableObject {
                 return (label, path)
             }
         guard !inputs.isEmpty else { pcbMessage = "choose at least one Gerber/Excellon file"; return }
-        // per-run 0700 temp directory: no predictable shared path, no
-        // race-replace hijack of the auto-load (review P1-3)
-        let runDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("othermill-pcb-" + UUID().uuidString)
-        try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        let safeOutDir = runDir.path
+        // User-visible output directory (issue 20): expand ~, refuse silly
+        // targets, create and verify writable — generated .ngc files are
+        // KEPT there instead of vanishing with a temp dir.
+        let trimmed = outDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outPath = ((trimmed.isEmpty ? NSHomeDirectory() + "/othermill-pcb" : trimmed) as NSString)
+            .expandingTildeInPath
+        guard outPath != "/" else {
+            pcbMessage = "refusing to write output to /"
+            return
+        }
+        let outFM = FileManager.default
+        do {
+            try outFM.createDirectory(atPath: outPath, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o755])
+        } catch {
+            pcbMessage = "cannot create output directory \(outPath): \(error.localizedDescription)"
+            return
+        }
+        guard outFM.isWritableFile(atPath: outPath) else {
+            pcbMessage = "output directory is not writable: \(outPath)"
+            return
+        }
+        let safeOutDir = outPath
 
         var args = [
             "--noconfigfile",               // never let a stray millproject hijack settings
@@ -521,7 +540,6 @@ final class AppModel: ObservableObject {
             proc.standardOutput = pipe
             proc.standardError = pipe
             do {
-                defer { try? FileManager.default.removeItem(at: runDir) }   // no leaks (round-4 P1-3)
                 try proc.run()
                 // watchdog: a hung pcb2gcode would leave availableData blocked
                 // forever and pcbRunning stuck true (round-5 P1-9)
@@ -567,7 +585,7 @@ final class AppModel: ObservableObject {
                                (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: newest, encoding: .utf8) {
                                 self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
-                                try? fm.removeItem(at: runDir)   // no temp-dir accumulation
+                                // output files persist in the user's dir (issue 20)
                             }
                         }
                     }

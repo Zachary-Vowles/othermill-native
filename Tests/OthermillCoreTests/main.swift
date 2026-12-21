@@ -309,6 +309,31 @@ do {
     check(overRPM.maxRequestedRPM == 99999, "S99999 reported for CLI RPM gate")
 }
 
+print("== Round 6 (issues #15-#21) regressions ==")
+do {
+    // issue 20: G17 / G61 accepted so standard pcb2gcode output streams
+    let planes = GCodeParser.parse("G17\nG0 X1 Y1")
+    check(planes.rejected.isEmpty, "G17 accepted (XY plane)")
+    checkEqual(planes.segments.count, 1, "G17 does not affect parsing")
+    let exact = GCodeParser.parse("G61\nG1 X2")
+    check(exact.rejected.isEmpty, "G61 accepted (exact path mode)")
+
+    // issue 20: a full pcb2gcode-style preamble loads without rejections
+    let cam = GCodeParser.parse("G17 G21 G40 G49 G80 G90\nG0 X0 Y0\nG1 Z-0.1 F100\nM5\nM30")
+    check(cam.rejected.isEmpty, "pcb2gcode-style preamble fully accepted")
+    checkEqual(cam.streamableLines.count, 5, "preamble lines all streamable")
+
+    // issue 15: status report carries a typed, bounded coord system
+    checkEqual(StatusReport().coordSystem, 1, "default coord system is G55/Bantam convention (2->report as 1)")
+
+    // issue 19: g2 branch follows the vendor binary (type 2 only)
+    let t = try NCTemplates()
+    check(t.machineInit(g2: true).contains { $0.contains("ja") }, "g2 init contains ja")
+    check(!t.machineInit(g2: false).contains { $0.contains("ja") }, "non-g2 init skips ja")
+
+    // issue 18 surface: ActiveOperation exists with the documented cases
+    // (behaviour is exercised on hardware — no serial port in unit tests)
+}
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")
