@@ -88,9 +88,10 @@ final class AppModel: ObservableObject {
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let snapshot = (self.connected, self.streaming, self.spindleRunning, self.probing, self.flags.idle)
+            let snapshot = (self.connected, self.streaming, self.spindleRunning,
+                            self.probing, self.flags.idle, self.continuousJogActive)
             let active = snapshot.0 &&
-                (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4)
+                (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4 || snapshot.5)
             guard active, let c = self.controller else { return }
             // Round 10 P0-1: the halt also tears down host-side job state —
             // clear the UI flags so a wake-up cannot silently resume into
@@ -181,6 +182,8 @@ final class AppModel: ObservableObject {
         lastProbeZ = nil
         status = StatusReport()
         flags = MachineFlags()   // Round 11 P2-1: stale Cover Open / E-Stop pills offline
+        limits = MachineLimits()          // Round 12 P2-3: stale travel limits offline
+        firmwareVersion = 0
         updateSleepLock()
         appendLog("-- disconnected --", received: false)
     }

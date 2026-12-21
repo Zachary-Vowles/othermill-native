@@ -268,8 +268,12 @@ case "probe":
     }
     // Round 11 P2-4: bounded wait — a lost prb report must not hang the CLI
     // forever (the controller's own probe watchdog fails the completion, so
-    // 5 min covers the longest legal probe).
-    if semaphore.wait(timeout: .now() + 300) == .timedOut { print("probe timed out") }
+    // 5 min covers the longest legal probe). Round 12 P2-2: disconnect on
+    // timeout.
+    if semaphore.wait(timeout: .now() + 300) == .timedOut {
+        print("probe timed out")
+        c.disconnect()
+    }
 
 case "spindle":
     guard let machine = try? findMachine() else { exit(1) }
@@ -397,7 +401,10 @@ case "clear-alarm":
         c.disconnect()
         semaphore.signal()
     }
-    if semaphore.wait(timeout: .now() + 30) == .timedOut { print("timed out") }
+    if semaphore.wait(timeout: .now() + 30) == .timedOut {
+        print("timed out")
+        c.disconnect()
+    }
 
 default:
     usage()

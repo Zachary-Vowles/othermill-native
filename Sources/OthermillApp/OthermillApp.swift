@@ -86,16 +86,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // active) is an active machine state even when nothing streams.
         if model.streaming || model.spindleRunning || model.probing ||
             !model.flags.idle || model.continuousJogActive {
-            let alert = NSAlert()
-            alert.messageText = "A job appears to be active."
-            alert.informativeText = "Quit anyway? The spindle will be stopped and the planner flushed before exit."
-            alert.addButton(withTitle: "Stop Machine & Quit")
             if hasMainWindow {
+                let alert = NSAlert()
+                alert.messageText = "A job appears to be active."
+                alert.informativeText = "Quit anyway? The spindle will be stopped and the planner flushed before exit."
+                alert.addButton(withTitle: "Stop Machine & Quit")
                 alert.addButton(withTitle: "Cancel")
+                alert.alertStyle = .warning
+                if alert.runModal() == .alertSecondButtonReturn { return .terminateCancel }
+            } else {
+                // Round 12 P2-2: headless (Cmd-W mid-cut) — a modal here
+                // delays the halt while nothing can be observed. Halt NOW.
+                model.appendLog("-- headless quit with active job — halting --", received: false)
             }
-            alert.alertStyle = .warning
-            let response = alert.runModal()
-            if hasMainWindow, response == .alertSecondButtonReturn { return .terminateCancel }
         }
         // disconnect() is the single halt path: feedhold + planner flush +
         // raw M5 + bounded TIOCOUTQ drain before close (issue 3). No retract.

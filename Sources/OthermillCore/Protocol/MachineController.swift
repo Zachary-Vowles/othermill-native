@@ -69,6 +69,11 @@ public final class MachineController: @unchecked Sendable {
     public var firmwareVersion: Double { lock.withLock { _firmwareVersion } }
     public var safetyTelemetrySeen: Bool { lock.withLock { _safetyTelemetrySeen } }
     private var estopWasActive = false
+    /// Round 12 P1-2: latched by every safety event (trip, e-stop, alarm,
+    /// clear-alarm, forced-sleep halt) — sr.home == 1 from firmware state
+    /// that predates the event must NOT re-arm motion; only a fresh
+    /// two-edge homing cycle clears it.
+    private var _requireRehome = false
     private var seenLimitAxes: Set<String> = []
     /// Round 9 P0-2: bumped ONLY when a real {"qr":N} frame arrives. The
     /// halt planner-empty check requires a FRESH qr (epoch advance) —
@@ -235,6 +240,7 @@ public final class MachineController: @unchecked Sendable {
         initPhase = .idle
         seenLimitAxes.removeAll()
         lock.unlock()
+        lock.withLock { _requireRehome = false }   // Round 12 P1-2: fresh session
         updateFlags { $0.connected = true }
         log("Opening connection to \(machine.type.label) device", received: false)
         if machine.type == .avrFTDI {
@@ -439,11 +445,6 @@ public final class MachineController: @unchecked Sendable {
         // deviation must be confirmed on hardware first (issue 19).
         let g2 = machine.type == .armOpenMoko
         var initLines = templates.machineInit(g2: g2)
-        // Round 11 P1-1: {"qr":""} REQUEST lines are poll probes, not cascade
-        // steps — their responses are excluded from the pendingInitLines
-        // countdown, so the count must exclude the requests too (a mismatch
-        // stalled init for the full 20 s deadline on every connect).
-        let qrProbeCount = initLines.filter { $0.contains("\"qr\"") }.count
         // Round 9 P1-7: NEVER write Bantam kinematics (ja=1000000, mt=600)
         // to a board whose firmware build is outside the known Othermill
         // range — the shared VID/PIDs make stock TinyG v2 / Arduino Due
@@ -463,9 +464,18 @@ public final class MachineController: @unchecked Sendable {
             }
         }
         initLines.append("{\"qv\":1}")            // queue reports → planner credits
-        initLines += refreshLines
+        // Round 12 P2-1: refreshLines LAST — the {"qr":""} probe lands when
+        // the host queue is empty, so observedMaxQR calibrates the real
+        // planner pool size during init (24/28/32-slot builds).
         initLines.append("G21 G90")              // Round 9 P0-6: assert metric+absolute at connect
         initLines += templates.requestSettings
+        initLines += refreshLines
+        // Round 11 P1-1 / Round 12 P1-1: {"qr":""} REQUEST lines are poll
+        // probes, not cascade steps — their responses are excluded from the
+        // pendingInitLines countdown, so the count must exclude the requests
+        // too. Computed AFTER refreshLines is appended (that is the only
+        // source of {"qr":""}).
+        let qrProbeCount = initLines.filter { $0.contains("\"qr\"") }.count
 
         lock.lock()
         pendingInitLines = initLines.count - qrProbeCount
@@ -1080,6 +1090,7 @@ public final class MachineController: @unchecked Sendable {
     private func processStatusResponse(_ sr: [String: Any]) {
         // ---- snapshot under lock, then mutate state WITHOUT holding it ----
         lock.lock()
+        let rehomeLatch = _requireRehome   // Round 12 P1-2: locked snapshot
         var s = _status
         // delta reports: MERGE keys, never overwrite (review P1-2 — a delta
         // without "coor" must not clobber the active WCS). Keys are allowlisted
@@ -1122,6 +1133,10 @@ public final class MachineController: @unchecked Sendable {
         // Round 11 P1-7: a MANUALLY started spindle (no job streaming), a
         // settling probe, and any claimed operation all count as "active" —
         // cover-open/ESC must cancel and M5 them too.
+        // Round 12 P2-3: spc parses BEFORE jobActive reads s.spindleState.
+        if let spc = J.int(sr, "spc", in: 0...3) {
+            s.spindleState = spc
+        }
         let jobActive = wasStreaming || pendingStreamCompletion != nil ||
                         probeCompletion != nil || probeSettleCompletion != nil ||
                         activeOperation != .none ||
@@ -1131,6 +1146,7 @@ public final class MachineController: @unchecked Sendable {
         // "idle" ONLY in truly quiescent states — .alarm/.shutdown/.initializing
         // must hold the lockouts (review P0-4.4)
         var statAlarmTrip = false
+        var rehomeLatchSet = false
         if let st = J.int(sr, "stat", in: 0...255) {
             let combined = CombinedState(rawValue: st) ?? .initializing
             newFlags.idle = (combined == .ready || combined == .stop || combined == .end)
@@ -1141,13 +1157,14 @@ public final class MachineController: @unchecked Sendable {
             if newFlags.alarmed, !oldFlags.alarmed {
                 statAlarmTrip = true
                 newFlags.homed = false
+                rehomeLatchSet = true   // Round 12 P1-2 (applied under lock below)
             }
         }
         if let home = J.number(sr, "home") {
-            newFlags.homed = (home != 0)
-        }
-        if let spc = J.int(sr, "spc", in: 0...3) {
-            s.spindleState = spc
+            // Round 12 P1-2: firmware home bits survive alarms, e-stops and
+            // sleep halts — a stale home==1 must not override the re-home
+            // lockout.
+            newFlags.homed = (home != 0) && !rehomeLatch && !newFlags.alarmed
         }
         if let coor = J.int(sr, "coor", in: 0...6) {
             s.coordSystem = coor
@@ -1155,6 +1172,7 @@ public final class MachineController: @unchecked Sendable {
         _status = s
         let flagsChanged = (newFlags != oldFlags)
         _flags = newFlags
+        if rehomeLatchSet { _requireRehome = true }   // Round 12 P1-2
         let snapshot = s
         let homedNow = newFlags.homed
         lock.unlock()
@@ -1181,6 +1199,7 @@ public final class MachineController: @unchecked Sendable {
             } else if started, homedNow, !snapshot.stat.isMoving, snapshot.stat != .homing {
                 clearHomingTracking()
                 releaseOperation()
+                lock.withLock { _requireRehome = false }   // Round 12 P1-2: fresh homing cycle
                 fireOnce("homed")
             }
         } else if homedNow && !oldFlags.homed {
@@ -1213,6 +1232,9 @@ public final class MachineController: @unchecked Sendable {
             if open && !oldFlags.interlock { safetyTrip = true }
         }
         if statAlarmTrip { safetyTrip = true }   // Round 11 P1-5: alarm stat = safety trip
+        if safetyTrip {
+            lock.withLock { _requireRehome = true }   // Round 12 P1-2
+        }
         if sr["safe"] != nil, let safe = J.number(sr, "safe"),
            let bits = Int(exactly: safe.rounded(.towardZero)) {
             let open = (bits & 0x1) != 0          // interlock OPEN
@@ -1288,6 +1310,7 @@ public final class MachineController: @unchecked Sendable {
                 releaseOperation()
                 clearHomingTracking()
                 updateFlags { $0.homed = false }   // re-home after any e-stop (§7.3)
+                lock.withLock { _requireRehome = true }   // Round 12 P1-2
                 if wasInitializing { machineInit() }
             }
             if (estp & 0x2) != 0 { // UNACKED
@@ -1316,31 +1339,40 @@ public final class MachineController: @unchecked Sendable {
         // polarity per firmware: e != 0 → probe SUCCEEDED (contact made)
         let e = J.int(prb, "e") ?? 0
         let z = J.number(coords, "z")
-        let result: MachinePosition?
-        let failureMessage: String
-        if e != 0, let z {
+        let lims = lock.withLock { _limits }
+        var result: MachinePosition?
+        var failureMessage: String
+        var retractTarget: Double
+        if e != 0, let z, (lims.min.z - 1.0)...(lims.max.z + 1.0) ~= z {
             result = MachinePosition(x: J.number(coords, "x") ?? 0,
                                      y: J.number(coords, "y") ?? 0,
                                      z: z)
             failureMessage = ""
-            // Round 10 P1-4: retract AFTER contact, in MACHINE coordinates
-            // clamped to Z travel — the pre-queued G91 G0 z+retract overshot
-            // Z_max whenever contact happened near the top of travel.
-            let lims = lock.withLock { _limits }
-            let retractZ = min(lims.max.z, z + 2.0)
-            var post: [String] = [String(format: "G53 G0 Z%.3f", retractZ)]
-            post.append(contentsOf: refreshLines)
-            enqueue(post.map { ($0, Self.classify($0)) })
+            // Round 10 P1-4 / Round 12 P1-3: retract AFTER contact, in
+            // MACHINE coordinates clamped to BOTH Z limits — a fuzzed
+            // {"prb":{"e":1,"z":-9999}} must never drive a G53 G0 Z-9997
+            // rapid plunge.
+            retractTarget = min(lims.max.z, max(lims.min.z, z + 2.0))
+        } else if e != 0 {
+            result = nil
+            failureMessage = "probe report outside Z envelope (z=\(z.map { String($0) } ?? "?")) — refused"
+            retractTarget = lock.withLock { probeStartHeight }
         } else {
             result = nil
             failureMessage = "probe failed (no contact)"
             // Round 9 P1-2 / Round 10 P1-4: no contact — retreat to the
             // start height (machine coords) and restore metric/absolute.
-            let startZ = lock.withLock { probeStartHeight }
-            var post: [String] = [String(format: "G53 G0 Z%.3f", startZ)]
-            post.append(contentsOf: refreshLines)
-            enqueue(post.map { ($0, Self.classify($0)) })
+            retractTarget = lock.withLock { probeStartHeight }
         }
+        // Retract/retreat goes out with the modal distance mode re-asserted
+        // (Round 12 P1-3), then a fresh status report.
+        var post: [String] = ["G21 G90", String(format: "G53 G0 Z%.3f", retractTarget)]
+        post.append(contentsOf: refreshLines)
+        enqueue(post.map { ($0, Self.classify($0)) })
+        // Round 11 P1-6: srEpoch baseline AFTER the enqueue, BEFORE the
+        // async settle — a retract completing before the settle starts
+        // still counts as observed.
+        let baselineSrEpoch = lock.withLock { srEpoch }
         // Round 8 P0-3 / Round 9 P1-2: prb arrives while `G91 G0 z<retract>`
         // and `G90` are STILL queued/executing. Release .probing here and
         // the UI re-enables jogs / origin writes in incremental mode
@@ -1351,13 +1383,13 @@ public final class MachineController: @unchecked Sendable {
         // and a superseded probe can never complete (gen guard).
         // Round 11 P1-6: srEpoch baseline captured AFTER the enqueue and
         // BEFORE the async settle — a retract that completes before the
-        // settle starts must still count as observed.
-        let baselineSrEpoch = lock.withLock { srEpoch }
+        // settle starts must still count as observed. (Captured above, at
+        // the enqueue site — see Round 12 P1-3.)
         let settle = DispatchWorkItem { [weak self] in
             guard let self else { return }
             // Round 11 P1-4: require a status report that arrived AFTER the
-            // retract was queued (srEpoch) and a fully drained wire —
-            // otherwise the settle passed at t≈0 ms while G53 G0 Z still ran.
+            // retract was queued (srEpoch baseline captured pre-enqueue) and
+            // a fully drained wire — otherwise the settle passed at t≈0 ms.
             var settled = false
             // Round 11 P1-6: sized to the retract travel (≤30 s) — a fixed
             // 6 s released .probing mid-retreat on slower Z moves.
@@ -1465,6 +1497,7 @@ public final class MachineController: @unchecked Sendable {
         releaseOperation()
         clearHomingTracking()
         updateFlags { $0.homed = false }
+        lock.withLock { _requireRehome = true }   // Round 12 P1-2
 
         _ = sendLineRaw("!\n")                       // feedhold: decel now
         _ = settleForHalt(timeout: 1.0)              // bounded decel settle
@@ -1493,6 +1526,10 @@ public final class MachineController: @unchecked Sendable {
         _ = sendLineRaw("M5\n")                      // executes (not in Hold)
         Thread.sleep(forTimeInterval: 0.1)
         _ = sendLineRaw("M5\n")                      // belt-and-braces pulse
+        // Round 12 P2-2: the qr zeroing must not wedge the post-wake session
+        // — reset flow-control accounting and re-query the AVR window.
+        lock.withLock { flow.clearFlowControlState() }
+        if machine.type == .avrFTDI { sendInit("rx") }
     }
 
     /// Round 9 P1-8: soft-alarm clear ({"clear":null}) — TinyG's standard
@@ -1505,9 +1542,10 @@ public final class MachineController: @unchecked Sendable {
         guard !f.interlock else { throw CoreError.interlockOpen }
         guard !f.estop else { throw CoreError.estopActive }
         sendLineRaw("{\"clear\":null}\n")
-        // Round 11 P1-5: the alarm corrupted step coordinates — motion stays
-        // locked until a fresh homing cycle.
+        // Round 11 P1-5 / Round 12 P1-2: the alarm corrupted step coordinates
+        // — motion stays locked until a fresh homing cycle.
         updateFlags { $0.homed = false }
+        lock.withLock { _requireRehome = true }
         refreshStatus()
     }
 
@@ -1994,7 +2032,9 @@ public final class MachineController: @unchecked Sendable {
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
         lines.append("G90")                                       // ALWAYS restore absolute mode
         lines.append("G21")
-        lines.append(contentsOf: refreshLines)
+        // Round 12 P2-3: NO refreshLines here — a pre-retract {"sr":""}
+        // would satisfy the settle loop's srEpoch guard before the retract
+        // has even moved (processProbe sends its own refresh).
         lock.lock()
         probeCompletion = { result in
             switch result {
