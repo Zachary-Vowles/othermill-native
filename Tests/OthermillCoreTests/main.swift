@@ -256,6 +256,59 @@ do {
     }
 }
 
+print("== GitHub issues regressions (round 5) ==")
+do {
+    // issue 4: a compact raw line (<=250 bytes) whose canonical re-serialized
+    // form exceeds the 250-byte RX limit must be rejected
+    var compact = "G1"
+    for _ in 0..<60 { compact += "X.1" }        // raw 182 bytes
+    check(compact.utf8.count <= 250, "compact raw line fits the raw limit")
+    let expanded = GCodeParser.parse(compact)
+    check(expanded.rejected.contains { $0.reason.contains("rewritten line") },
+          "canonical expansion over 250 bytes rejected")
+    check(expanded.streamableLines.isEmpty, "oversize rewritten line not streamable")
+
+    // issue 4: canSend rejects a line that can never fit the RX window
+    for arch in [MachineArch.arm, MachineArch.avr] {
+        var f = FlowController(arch: arch)
+        if arch == .avr { f.charWindow = 255 }
+        let big = String(repeating: "X", count: 251)
+        checkEqual(f.canSend(big, type: .motion), -6, "\(arch) oversize line rejected with -6")
+    }
+    // issue 4: ARM buffer-full applies even when pendingBytes == 0
+    var armFull = FlowController(arch: .arm)
+    let exact = String(repeating: "X", count: 250)   // wireLen 251 > 250
+    checkEqual(armFull.canSend(exact, type: .gcode), -6, "ARM 251-byte line rejected even when empty")
+
+    // issue 11: ARM counts raw lines in pendingBytes; realtime chars do not
+    var arm = FlowController(arch: .arm)
+    arm.didSend(line: "M5\n", wirePayload: "M5\n", type: .feedholdRaw)
+    checkEqual(arm.pendingBytes, 3, "ARM raw M5 counted in pendingBytes")
+    arm.didSend(line: "!\n", wirePayload: "!\n", type: .feedholdRaw)
+    checkEqual(arm.pendingBytes, 3, "realtime ! never counted")
+    arm.didSend(line: "%\n", wirePayload: "%\n", type: .feedholdRaw)
+    checkEqual(arm.pendingBytes, 3, "realtime % never counted")
+
+    // issue 13: G91 before any absolute positioning move is rejected
+    let relFirst = GCodeParser.parse("G91\nX10 Y0\n")
+    check(relFirst.rejected.contains { $0.reason.contains("G91 before") },
+          "G91 before first absolute move rejected")
+    check(!relFirst.streamableLines.contains("G91"), "rejected G91 line is never streamable")
+    // G91 AFTER an absolute move is fine
+    let relAfter = GCodeParser.parse("G0 X1\nG91\nX1\n")
+    check(relAfter.rejected.isEmpty, "G91 after an absolute move accepted")
+    // G90 alone does not establish a start point
+    let g90ThenG91 = GCodeParser.parse("G90\nG91\nX1\n")
+    check(g90ThenG91.rejected.contains { $0.reason.contains("G91 before") },
+          "G90 without a move still leaves the start unknown")
+
+    // issue 14: CLI send gate uses the parser — WCS/oversize/RPM are rejected
+    let wcs = GCodeParser.parse("G92 X0")
+    check(!wcs.rejected.isEmpty, "G92 rejected by the send allowlist")
+    let overRPM = GCodeParser.parse("M3 S99999")
+    check(overRPM.maxRequestedRPM == 99999, "S99999 reported for CLI RPM gate")
+}
+
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")

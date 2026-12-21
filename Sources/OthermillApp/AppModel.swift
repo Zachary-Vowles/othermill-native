@@ -523,6 +523,13 @@ final class AppModel: ObservableObject {
             do {
                 defer { try? FileManager.default.removeItem(at: runDir) }   // no leaks (round-4 P1-3)
                 try proc.run()
+                // watchdog: a hung pcb2gcode would leave availableData blocked
+                // forever and pcbRunning stuck true (round-5 P1-9)
+                let killer = DispatchWorkItem {
+                    if proc.isRunning { proc.terminate() }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
+                defer { killer.cancel() }
                 // drain BEFORE waitUntilExit (pipe deadlock) — bounded at 1 MB
                 // (review round-3 P1-4)
                 var collected = Data()
@@ -590,12 +597,21 @@ final class AppModel: ObservableObject {
         return SIMD3(status.raw["ofsx"] ?? 0, status.raw["ofsy"] ?? 0, status.raw["ofsz"] ?? 0)
     }
 
-    /// Cutting diameter (mm) from the tool profile: tip point for pointed
-    /// tools, max profile diameter for end/ball mills (review P1-6.4).
+    /// Cutting diameter (mm) from the tool profile. The profile lists points
+    /// from shank down to tip as [diameter, length, taper, tip]; the shank is
+    /// almost always 3.175 mm and must NOT be used as the cut width.
+    ///  - flat end mills / engraving bits: the diameter at the bottom point
+    ///  - ball mills (bottom point diameter 0): the largest diameter of the
+    ///    rounded cutting end (tip-flagged points)
     var currentMillDiameter: Double {
-        if let profile = library?.tools[safe: selectedToolIndex]?.profile {
-            let diameters = profile.compactMap { $0.first }.filter { $0 > 0 }
-            if let maxD = diameters.max() { return maxD }
+        if let profile = library?.tools[safe: selectedToolIndex]?.profile,
+           let last = profile.last, let lastD = last.first {
+            if lastD > 0 { return lastD }
+            let tipDias = profile
+                .filter { $0.count > 3 && $0[3] > 0 }
+                .compactMap { $0.first }
+                .filter { $0 > 0 }
+            if let ballD = tipDias.max() { return ballD }
         }
         return 3.175
     }

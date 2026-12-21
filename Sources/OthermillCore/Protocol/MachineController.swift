@@ -74,6 +74,10 @@ public final class MachineController: @unchecked Sendable {
     private var sentStreamLines = 0
     private var pumpScheduled = false
     private var lastQRRequest = Date.distantPast
+    /// Serializes the pump critical section (dequeue → port.write → didSend).
+    /// Without it, two threads can both observe canSend==0 and write lines out
+    /// of order / double-admit past the RX window (round-5 P0-1).
+    private let pumpLock = NSLock()
 
     private var probeCompletion: ((Result<MachinePosition, Error>) -> Void)?
     private var probeTimeoutWork: DispatchWorkItem?
@@ -83,9 +87,14 @@ public final class MachineController: @unchecked Sendable {
 
     // Jog resume timer (cancellable — must die on cancel/pause/disconnect)
     private var jogResumeWork: DispatchWorkItem?
-    // Delayed M5 from cancel() — must die on connect/disconnect/new cancel
-    // (review round 2 P0-1: a stale halt could kill a NEW job's spindle)
+    // Delayed halt sequence from cancel() — must die on connect/disconnect/
+    // new cancel (review round 2 P0-1: a stale halt could kill a NEW job's
+    // spindle). `haltEpoch` invalidates queued M5/verify/retract steps.
     private var haltWork: DispatchWorkItem?
+    private var haltEpoch = 0
+    /// Private serial queue for delayed halt steps — NEVER the serial read
+    /// thread (a sleep there would starve telemetry / E-Stop delivery).
+    private let haltQueue = DispatchQueue(label: "othermill.halt", qos: .userInitiated)
 
     // Callbacks (invoked on the caller/serial thread; hop to main in the UI layer)
     public var onEvent: ((String) -> Void)?
@@ -105,6 +114,7 @@ public final class MachineController: @unchecked Sendable {
         port.onDisconnected = { [weak self] reason in
             guard let self else { return }
             self.failAllPending(reason: .machineNotConnected)
+            self.resetSessionState()          // never resume an old job (issue 10)
             self.lock.lock()
             self.flags.connected = false
             self.flags.idle = true
@@ -132,10 +142,7 @@ public final class MachineController: @unchecked Sendable {
 
     @discardableResult
     public func connect() -> Bool {
-        lock.lock()
-        haltWork?.cancel()
-        haltWork = nil
-        lock.unlock()
+        resetSessionState()
         guard port.open() else { return false }
         lock.lock()
         flow = FlowController(arch: machine.type.arch)
@@ -158,30 +165,78 @@ public final class MachineController: @unchecked Sendable {
         return true
     }
 
-    /// Full halt before the port closes: feedhold + planner flush + raw M5
-    /// (out-of-band, never starved by flow control), then drain.
-    public func disconnect() {
+    /// Drops every piece of per-connection session state: queued lines, the
+    /// streaming flag, timers, one-shot handlers and the e-stop latch. A
+    /// reconnect must never resume a previous job's remaining lines (issue 10).
+    private func resetSessionState() {
         lock.lock()
+        queue.removeAll()
+        streaming = false
+        streamFinished = nil
+        pendingStreamCompletion = nil
+        streamIdleWatchdog?.cancel()
+        streamIdleWatchdog = nil
+        totalStreamLines = 0
+        sentStreamLines = 0
+        pumpScheduled = false
+        lastQRRequest = .distantPast
+        probeCompletion = nil
+        probeTimeoutWork?.cancel()
+        probeTimeoutWork = nil
+        jogResumeWork?.cancel()
+        jogResumeWork = nil
         haltWork?.cancel()
         haltWork = nil
+        haltEpoch &+= 1
+        estopWasActive = false
+        onceHandlers.removeAll()
+        configReadCompletion = nil
+        configReadCount = 0
+        queuedSettingsLines = false
+        initDeadline?.cancel()
+        initDeadline = nil
         lock.unlock()
-        guard flagsSnapshot().connected else { port.close(); return }
-        port.flushTX()
+    }
+
+    /// The SINGLE halt path on quit / Ctrl-C / disconnect: feedhold + planner
+    /// flush, wait for deceleration, raw M5, then a BOUNDED drain-and-close
+    /// so the final M5 actually leaves the port (issue 3). No TCOFLUSH: the
+    /// kernel TX queue holds only complete lines and a flush can leave a
+    /// half-line that the next M5 would splice onto (issue 7).
+    public func disconnect() {
+        let wasConnected = lock.withLock { flags.connected }
+        guard wasConnected else {
+            resetSessionState()
+            port.close()
+            return
+        }
+        invalidateHalt()
         sendLineRaw("!\n")
         if machine.type == .avrFTDI {
             sendLineRaw("{\"qf\":\"\"}\n")
         } else {
             sendLineRaw("%\n")
         }
+        Thread.sleep(forTimeInterval: 0.15)   // feedhold decel + planner flush
         sendLineRaw("M5\n")
-        port.drainAsync()   // never block the caller on tcdrain (review P0-7.2)
-        streaming = false
+        if machine.type == .avrFTDI { sendInit("rx") }
         failAllPending(reason: .machineNotConnected)
-        port.close()
+        resetSessionState()
+        port.drainAndClose(timeout: 0.5)      // TIOCOUTQ poll, then close
         lock.withLock {
             flags.connected = false
             flags.idle = true
         }
+    }
+
+    /// Invalidates every pending/delayed halt step.
+    private func invalidateHalt() {
+        lock.lock()
+        haltEpoch &+= 1
+        let w = haltWork
+        haltWork = nil
+        lock.unlock()
+        w?.cancel()
     }
 
     public var isConnected: Bool { port.isOpen }
@@ -189,7 +244,10 @@ public final class MachineController: @unchecked Sendable {
     /// `sendInit` — transmits `{"<name>":""}\r` (§4.2).
     private func sendInit(_ name: String) {
         let line = "{\"" + name + "\":\"\"}\r"
-        port.write(Array(line.utf8))
+        if !port.write(Array(line.utf8)) {
+            log("write failed for request \(name) — link may be down", received: false)
+            return
+        }
         lock.lock()
         flow.didSend(line: line, wirePayload: line, type: .request)
         lock.unlock()
@@ -201,7 +259,15 @@ public final class MachineController: @unchecked Sendable {
     /// mutating command reaches the device (review P1-8). Non-TinyG devices
     /// fail init and stay locked out instead of receiving configuration writes.
     public func machineInit() {
-        lock.withLock { safetyTelemetrySeen = false }   // profile may change mid-session (round-4 P1-4)
+        // Re-prove identity on EVERY init: after an e-stop mid-cascade the
+        // cascade must run again, not skip straight past it (issue 5).
+        lock.withLock {
+            safetyTelemetrySeen = false      // profile may change mid-session (round-4 P1-4)
+            identityConfirmed = false
+            initFailed = false
+            initPhase = .idle
+            pendingInitLines = 0
+        }
         updateFlags { $0.initializing = true; $0.idle = true }
 
         // Phase 1: read-only identity interrogation
@@ -273,8 +339,10 @@ public final class MachineController: @unchecked Sendable {
     }
 
     private func finishInitialization(failed: Bool) {
+        lock.lock()
         initDeadline?.cancel()
         initDeadline = nil
+        lock.unlock()
         lock.withLock { initPhase = failed ? .failed : .complete }
         updateFlags {
             $0.initializing = false
@@ -320,15 +388,21 @@ public final class MachineController: @unchecked Sendable {
     // MARK: - Queue / streaming (§5.3)
 
     public func enqueue(_ lines: [(String, LineType)]) {
-        // AVR hard guard: a line longer than the RX buffer can never be
-        // admitted and would deadlock the queue (review P0-7.1).
+        // A line larger than the RX window can never be admitted. Silently
+        // dropping it mid-job would skip a move, so abort instead (issue 4).
         var filtered: [(String, LineType)] = []
+        var oversize = false
         for (line, type) in lines {
-            if machine.type == .avrFTDI, type != .comment, line.utf8.count + 1 > 254 {
-                log("dropped: line exceeds AVR 254-byte RX buffer (\(line.utf8.count) bytes)", received: false)
+            if type != .comment, line.utf8.count + 1 > FlowController.pendingBytesMax {
+                log("refused: line exceeds the \(FlowController.pendingBytesMax)-byte RX window (\(line.utf8.count) bytes)", received: false)
+                oversize = true
                 continue
             }
             filtered.append((line, type))
+        }
+        if oversize {
+            cancel(retractZ: false, reason: .unsupported("line exceeds RX buffer"))
+            return
         }
         guard !filtered.isEmpty else { return }
         lock.lock()
@@ -342,6 +416,12 @@ public final class MachineController: @unchecked Sendable {
     /// host — the planner may still be cutting).
     public func runProgram(_ lines: [String], completion: ((Result<Void, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
+        // a canonical line over the RX window can never be streamed safely
+        // (issue 4) — refuse the whole job up front
+        if lines.contains(where: { $0.utf8.count + 1 > FlowController.pendingBytesMax }) {
+            completion?(.failure(CoreError.unsupported("line exceeds RX buffer")))
+            return
+        }
         do { try guardSafeToMove() } catch { completion?(.failure(error)); return }
         lock.lock()
         if streaming {
@@ -366,6 +446,8 @@ public final class MachineController: @unchecked Sendable {
         flow.killFlag = false
         haltWork?.cancel()   // a stale delayed M5 must never fire mid-cut (round-3 P0-1)
         haltWork = nil
+        haltEpoch &+= 1
+        queue.removeAll()
         queue.append(contentsOf: program.map { ($0, Self.classify($0)) })
         lock.unlock()
         onStreamProgress?(0, program.count)
@@ -404,15 +486,31 @@ public final class MachineController: @unchecked Sendable {
 
     private func pump() {
         guard isConnected else { return }
+        pumpLock.lock()          // one pump at a time (round-5 P0-1 / issue 6)
+        let post = pumpLocked()
+        pumpLock.unlock()
+        post?()                  // runs AFTER pumpLock is released
+    }
+
+    /// Pump body. MUST be called with `pumpLock` held. Returns an optional
+    /// action that must run AFTER the lock is released (it may re-enter
+    /// pump(), e.g. cancel()).
+    private func pumpLocked() -> (() -> Void)? {
         while true {
             lock.lock()
             // Abort immediately if a safety interlock trips mid-stream (§7.3)
             if streaming, !flow.killFlag,
                flags.interlock || flags.estop || flags.escRebooting {
+                streaming = false
+                let finished = streamFinished
+                streamFinished = nil
+                queue.removeAll()
                 lock.unlock()
-                cancel(retractZ: false, reason: .safetyStop)
-                return
-            }   // (retractZ forced false — P0-1.3)
+                if let finished { finished(.failure(CoreError.safetyStop)) }
+                return { [weak self] in
+                    self?.cancel(retractZ: false, reason: .safetyStop)
+                }
+            }
             guard !queue.isEmpty else {
                 let wasStreaming = streaming
                 let finished = streamFinished
@@ -426,7 +524,7 @@ public final class MachineController: @unchecked Sendable {
                 if wasStreaming, finished != nil {
                     scheduleStreamIdleCompletion(finished)
                 }
-                return
+                return nil
             }
             let (line, type) = queue[0]
             let verdict = flow.canSend(line, type: type)
@@ -445,6 +543,20 @@ public final class MachineController: @unchecked Sendable {
                 queue.removeFirst()
                 lock.unlock()
                 log(line, received: false)
+            } else if verdict == -6 {
+                // a line that can never fit the RX window: abort, never skip
+                // a move silently (issue 4)
+                queue.removeFirst()
+                let finished = streamFinished
+                streamFinished = nil
+                streaming = false
+                queue.removeAll()
+                lock.unlock()
+                log("oversize line exceeds the RX window — aborting", received: false)
+                if let finished { finished(.failure(CoreError.unsupported("line exceeds RX buffer"))) }
+                return { [weak self] in
+                    self?.cancel(retractZ: false, reason: .unsupported("line exceeds RX buffer"))
+                }
             } else {
                 // blocked: ARM planner full → poll qr instead of blind waiting
                 // (only when the RX window can still accept the poll itself)
@@ -454,20 +566,22 @@ public final class MachineController: @unchecked Sendable {
                     lastQRRequest = Date()
                     lock.unlock()
                     sendInit("qr")
-                    schedulePumpRetry()
                 } else {
-                    schedulePumpRetry()
                     lock.unlock()
                 }
-                return
+                schedulePumpRetry()
+                return nil
             }
         }
     }
 
     /// Deduplicated 50 ms retry (prevents exponential timer storms).
     private func schedulePumpRetry() {
-        guard !pumpScheduled else { return }
+        // ALWAYS called with `lock` released (issue 12 — one convention)
+        lock.lock()
+        if pumpScheduled { lock.unlock(); return }
         pumpScheduled = true
+        lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -484,12 +598,28 @@ public final class MachineController: @unchecked Sendable {
         guard let finished else { return }
         lock.lock()
         pendingStreamCompletion = finished
+        lock.unlock()
+        armStreamIdleWatchdog()
+    }
+
+    /// (Re)arms the 45 s fallback. Every status report received while the
+    /// planner is still draining pushes it out, so a slow-but-moving cut is
+    /// never reported complete and the sleep lock is never released mid-cut
+    /// (issue 9). It fires only after 45 s with NO status reports at all
+    /// (i.e. periodic reporting is broken).
+    private func armStreamIdleWatchdog() {
+        lock.lock()
+        guard pendingStreamCompletion != nil else { lock.unlock(); return }
+        streamIdleWatchdog?.cancel()
         let deadline = DispatchWorkItem { [weak self] in
-            if let owned = self?.claimStreamIdleCompletion() {
-                owned(.success(()))
+            guard let self else { return }
+            let tripped = self.lock.withLock {
+                self.flags.interlock || self.flags.estop || self.flags.alarmed
+            }
+            if let owned = self.claimStreamIdleCompletion() {
+                owned(tripped ? .failure(CoreError.safetyStop) : .success(()))
             }
         }
-        streamIdleWatchdog?.cancel()
         streamIdleWatchdog = deadline
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: deadline)
@@ -526,7 +656,9 @@ public final class MachineController: @unchecked Sendable {
         lock.unlock()
         log(payload, received: false)
         // `%` boundary: the original app dumps buffers, arms a kill-flag and
-        // resumes (finishFlush) 1 s later (§5.3)
+        // resumes (finishFlush) 1 s later (§5.3). The resync runs on a fresh
+        // thread — pump() re-entrancy is guarded by pumpLock being released
+        // before this fires (asyncAfter ⇒ different execution context).
         if payload.contains("%") {
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, self.isConnected else { return }
@@ -658,8 +790,10 @@ public final class MachineController: @unchecked Sendable {
             lock.unlock()
             pump = true
         }
-        // stream abort on fatal status (alarm/buffer-fatal classes)
-        if code != 0, Self.isStreamFatal(code), lock.withLock({ streaming }) {
+        // stream abort on fatal status (alarm/buffer-fatal classes) — also
+        // during the planner tail drain (round-5 P0-3)
+        if code != 0, Self.isStreamFatal(code),
+           lock.withLock({ streaming || pendingStreamCompletion != nil || probeCompletion != nil }) {
             cancel(retractZ: false, reason: .safetyStop)
         }
         return pump
@@ -724,6 +858,10 @@ public final class MachineController: @unchecked Sendable {
         }
         let wasStreaming = streaming
         let oldFlags = flags
+        // jobActive covers the planner TAIL DRAIN (streaming is already false
+        // while up to 28 moves still execute) plus jog/probe/home (issue 2)
+        let jobActive = wasStreaming || pendingStreamCompletion != nil ||
+                        probeCompletion != nil || !oldFlags.idle || s.stat.isMoving
         var newFlags = flags
         // "idle" ONLY in truly quiescent states — .alarm/.shutdown/.initializing
         // must hold the lockouts (review P0-4.4)
@@ -755,11 +893,11 @@ public final class MachineController: @unchecked Sendable {
 
         // safety fields (§5.2) — abort any active stream the instant the
         // cover opens or the e-stop/ESC trips (NO locks held here)
-        var safetyTripped = false
+        var safetyTrip = false
         if let ilck = J.number(sr, "ilck") {
             let open = (ilck != 0)
             updateFlags { $0.interlock = open }
-            safetyTripped = safetyTripped || (open && wasStreaming)
+            if open && !oldFlags.interlock { safetyTrip = true }
         }
         if sr["safe"] != nil, let safe = J.number(sr, "safe"),
            let bits = Int(exactly: safe.rounded(.towardZero)) {
@@ -769,12 +907,17 @@ public final class MachineController: @unchecked Sendable {
                 $0.interlock = open
                 $0.escRebooting = escFault
             }
-            safetyTripped = safetyTripped || ((open || escFault) && wasStreaming)
+            if (open || escFault) && !(oldFlags.interlock || oldFlags.escRebooting) {
+                safetyTrip = true
+            }
         }
-        if safetyTripped {
-            // a tripped machine must be re-homed before further motion
+        if safetyTrip {
+            // an interlock break / ESC fault ALWAYS clears homed (§7.3); the
+            // halt sequence only runs when a job/jog/probe/home is active
             updateFlags { $0.homed = false }
-            cancel(retractZ: false, reason: .safetyStop)
+            if jobActive {
+                cancel(retractZ: false, reason: .safetyStop)
+            }
         }
         if let estp = J.int(sr, "estp", in: 0...7) {
             processEstop(estp)
@@ -782,11 +925,19 @@ public final class MachineController: @unchecked Sendable {
         if sr["estpc"] != nil {
             requestSR()
         }
-        // finished stream: complete when the planner reports a non-moving state
-        if !wasStreaming, streamIdleWatchdog != nil,
-           !snapshot.stat.isMoving, snapshot.stat != .hold {
-            if let finished = claimStreamIdleCompletion() {
-                finished(.success(()))
+        // finished stream: complete only when the planner reports a
+        // non-moving, non-alarm state. Each report while still moving pushes
+        // the fallback timer out so a slow cut is never reported complete
+        // (issue 9).
+        let hasIdleWatchdog = lock.withLock { streamIdleWatchdog != nil }
+        if !wasStreaming, hasIdleWatchdog {
+            if !snapshot.stat.isMoving, snapshot.stat != .hold {
+                if let finished = claimStreamIdleCompletion() {
+                    let bad = (snapshot.stat == .alarm || snapshot.stat == .shutdown)
+                    finished(bad ? .failure(CoreError.safetyStop) : .success(()))
+                }
+            } else {
+                armStreamIdleWatchdog()
             }
         }
         // spindleRunning must not be clobbered when the profile omits sps
@@ -796,6 +947,9 @@ public final class MachineController: @unchecked Sendable {
     /// processEstop (§7.2).
     private func processEstop(_ estp: Int) {
         let wasActive = lock.withLock { estopWasActive }
+        // NOTE: never cancel haltWork here — that would also cancel the
+        // pending M5 and leave the spindle running after an e-stop (issue 1).
+        // The halt steps re-check safety before retracting.
         if estp == 0 {
             if wasActive {
                 sendLineRaw("M30\n")   // raw recovery
@@ -876,6 +1030,7 @@ public final class MachineController: @unchecked Sendable {
     /// Feedhold `!\n` (§5.3 / pause).
     public func pause() {
         cancelJogResumeTimer()
+        // do NOT touch haltWork: a pending cancel()'s M5 must still land
         sendLineRaw("!\n")
     }
 
@@ -883,66 +1038,121 @@ public final class MachineController: @unchecked Sendable {
     public func resume() { sendLineRaw("~\n") }
 
     /// Real firmware-level stop: feedhold `!` → planner flush (`%` on ARM,
-    /// `{"qf":""}` on AVR) → raw out-of-band `M5` (never flow-controlled —
-    /// review P0-3.1) → optional `G53 G0 Z0` retract.
-    /// The retract is NEVER sent on safety trips or unhomed machines.
+    /// `{"qf":""}` on AVR) → raw out-of-band `M5` after decel → optional
+    /// `G53 G0 Z0` retract. The M5 is ALWAYS sent (even on an e-stop — the
+    /// e-stop does not stop the spindle by itself); the retract is
+    /// re-evaluated at execution time and never sent on a safety trip, an
+    /// open cover, an alarm, or an unhomed machine.
     public func cancel(retractZ: Bool = true, reason: CoreError = .estopActive) {
         cancelJogResumeTimer()
         lock.lock()
-        haltWork?.cancel()
+        haltEpoch &+= 1
+        let epoch = haltEpoch
+        let prior = haltWork
         haltWork = nil
         lock.unlock()
-        // 1. flush the TX buffer BEFORE writing halt bytes — a TCIOFLUSH-style
-        // wipe after `!` would discard the feedhold itself (review P0-1.1)
-        port.flushTX()
-        // 2. feedhold + planner flush (raw, out-of-band)
+        prior?.cancel()
+        // 1. feedhold + planner flush (raw, out-of-band). NO TCOFLUSH: the
+        // kernel TX queue holds only COMPLETE lines, and wiping it can leave
+        // a half-line in the firmware buffer that the next M5 would splice
+        // onto (issue 7). `!` + `%` discard those lines on the machine.
         sendLineRaw("!\n")
         if machine.type == .avrFTDI {
             sendLineRaw("{\"qf\":\"\"}\n")   // AVR: JSON queue flush
         } else {
             sendLineRaw("%\n")               // ARM: real-time queue-flush char
         }
-        // 3. spindle off RAW after a beat — the delay runs on a halt queue,
-        // NEVER on the serial read thread (review P0-3); routed through
-        // sendLineRaw/sendInit so AVR window accounting stays exact
-        // (round-4 P1-1), and the operator retract fires AFTER the M5 lands
-        // so the Z rapid never begins with the spindle still commanded on
-        // (round-4 P1-2). Cancellable: a stale halt can never kill a new job.
-        let wantsRetract = retractZ && {
-            let f = flagsSnapshot()
-            return f.homed && !f.estop && !f.interlock && !f.escRebooting
-        }()
-        let haltedMachine = machine
-        let halt = DispatchWorkItem { [weak self] in
-            guard let self, self.isConnected else { return }
-            self.sendLineRaw("M5\n")
-            if haltedMachine.type == .avrFTDI {
-                self.sendInit("rx")   // resync the AVR window after the flush
-            }
-            _ = self.lock.withLock { self.haltWork = nil }
-            if wantsRetract {
-                self.enqueue([("G53 G0 Z0", .gcode)])
-            }
+        // 2. delayed halt sequence on a private serial queue — never the read
+        // thread, and invalidated by a newer cancel/connect/disconnect/job
+        let work = DispatchWorkItem { [weak self] in
+            self?.runHaltSteps(epoch: epoch, wantsRetract: retractZ)
         }
         lock.lock()
-        haltWork?.cancel()
-        haltWork = halt
+        haltWork = work
         lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15, execute: halt)
-        // 4. RX-only flush (never TCIOFLUSH now that halt bytes are gone) +
-        // host-side cleanup; dangling completions fail fast
-        port.flushRX()
+        haltQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
+        // 3. host-side cleanup; dangling completions fail fast
         failAllPending(reason: reason)
         flushJobQueue(reason: reason)
         lock.lock()
         flow.clearFlowControlState()
         flow.killFlag = false
         lock.unlock()
-        // 5. a tripped machine must be re-homed before further motion (§7.3)
+        // 4. a tripped machine must be re-homed before further motion (§7.3)
         if isSafetyStop(reason) {
             updateFlags { $0.homed = false }
             refreshStatus()
         }
+    }
+
+    /// True while `epoch` is still the current halt generation.
+    private func haltStepValid(_ epoch: Int) -> Bool {
+        isConnected && lock.withLock { haltEpoch == epoch }
+    }
+
+    /// Delayed halt sequence (runs on `haltQueue`, never the serial read
+    /// thread). Issues 1 & 8: M5 is unconditional; the retract is re-checked
+    /// at execution time; Hold is exited with `~` only after the planner
+    /// flush has settled; the spindle is verified off with bounded retries.
+    private func runHaltSteps(epoch: Int, wantsRetract: Bool) {
+        guard haltStepValid(epoch) else { return }
+        requestSR()
+        // early M5 (covers short decel; re-sent after the flush settles)
+        _ = sendLineRaw("M5\n")
+        if machine.type == .avrFTDI { sendInit("rx") }
+
+        // Wait (bounded, ≤2.5 s) for the feedhold + planner flush to settle
+        // so `~` below cannot resume a cut.
+        var settledInHold = false
+        for _ in 0..<25 {
+            guard haltStepValid(epoch) else { return }
+            let st = lock.withLock { status.stat }
+            if st == .hold { settledInHold = true; break }
+            if !st.isMoving && st != .run { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        guard haltStepValid(epoch) else { return }
+
+        // Exit Hold so the UI unlocks (issue 8: cancel never sent `~`).
+        if settledInHold {
+            _ = sendLineRaw("~\n")
+            Thread.sleep(forTimeInterval: 0.1)
+            guard haltStepValid(epoch) else { return }
+        }
+
+        // Verify the spindle is off; an M5 sent before the `%` flush landed
+        // may have been discarded with the planner (issue 8) → retry.
+        for attempt in 0..<3 {
+            guard haltStepValid(epoch) else { return }
+            _ = sendLineRaw("M5\n")
+            if machine.type == .avrFTDI { sendInit("rx") }
+            requestSR()
+            Thread.sleep(forTimeInterval: 0.3)
+            guard haltStepValid(epoch) else { return }
+            let running = lock.withLock { () -> Bool in
+                if let spc = status.spindleState { return spc != 0 }
+                return status.spindleSpeed > 50
+            }
+            if !running { break }
+            if attempt == 2 {
+                log("halt: spindle still reports running after 3× M5", received: false)
+            }
+        }
+        guard haltStepValid(epoch) else { return }
+
+        // Retract is re-evaluated AT EXECUTION TIME (issue 1): never rapid Z
+        // with the cover open, e-stop latched, alarm, init, or still moving.
+        if wantsRetract {
+            let f = flagsSnapshot()
+            let (alarmed, st) = lock.withLock { (flags.alarmed, status.stat) }
+            if f.homed, !f.estop, !f.interlock, !f.escRebooting, !alarmed,
+               !f.initializing, !st.isMoving {
+                enqueue([("G53 G0 Z0", .gcode)])
+            }
+        }
+        lock.lock()
+        if haltEpoch == epoch { haltWork = nil }
+        lock.unlock()
     }
 
     public func flushJobQueue(reason: CoreError = .estopActive) {
@@ -956,12 +1166,18 @@ public final class MachineController: @unchecked Sendable {
         if wasStreaming { finished?(.failure(reason)) }
     }
 
-    private func sendLineRaw(_ line: String) {
-        port.write(Array(line.utf8))
+    @discardableResult
+    private func sendLineRaw(_ line: String) -> Bool {
+        let ok = port.write(Array(line.utf8))
+        if !ok {
+            log("raw write failed (link down?): \(line.trimmingCharacters(in: .whitespacesAndNewlines))", received: false)
+            return false
+        }
         lock.lock()
         flow.didSend(line: line, wirePayload: line, type: .feedholdRaw)
         lock.unlock()
         log(line, received: false)
+        return true
     }
 
     /// Set work origin: G10 L2 P<coord> (§6.3) — metric + absolute enforced,
@@ -992,6 +1208,7 @@ public final class MachineController: @unchecked Sendable {
             throw CoreError.unsupported("RPM \(rpm) outside 1…\(maxRPM) for this machine")
         }
         lock.lock()
+        haltEpoch &+= 1
         haltWork?.cancel()
         haltWork = nil
         lock.unlock()
@@ -1061,6 +1278,7 @@ public final class MachineController: @unchecked Sendable {
         let lims = lock.withLock { limits }
         updateFlags { $0.homed = false }
         lock.lock()
+        haltEpoch &+= 1
         haltWork?.cancel()
         haltWork = nil
         lock.unlock()
@@ -1126,6 +1344,7 @@ public final class MachineController: @unchecked Sendable {
             }
         }
         probeTarget = MachinePosition(x: 0, y: 0, z: startZ + distance)
+        haltEpoch &+= 1
         haltWork?.cancel()   // no stale M5 during a probe (round-3 P0-1)
         haltWork = nil
         lock.unlock()

@@ -83,7 +83,8 @@ func installSignalHalt(_ c: MachineController) {
     signal(SIGINT, SIG_IGN)   // BEFORE resume
     let src = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
     src.setEventHandler {
-        c.cancel(retractZ: false)
+        // disconnect() halts, sends M5 and waits for a bounded drain before
+        // closing the port (issue 3) — do not exit before the drain.
         c.disconnect()
         exit(130)
     }
@@ -248,9 +249,28 @@ case "spindle":
 case "send":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
-    guard let line = arg("--line") else { print("need --line"); exit(1) }
+    guard var line = arg("--line") else { print("need --line"); exit(1) }
     if line.contains("{") || line.contains("}") {
         print("send is for single G-code lines — JSON control is blocked"); exit(1)
+    }
+    // Same untrusted-file allowlist the app uses (issue 14): reject WCS,
+    // G28.3/G92, protocol chars, oversize lines, and RPMs above the machine
+    // limit. --unsafe is an explicit developer override.
+    if !flag("--unsafe") {
+        let parsed = GCodeParser.parse(line)
+        if !parsed.rejected.isEmpty {
+            print("refused: \(parsed.rejected.map { $0.reason }.joined(separator: "; ")) — pass --unsafe to override")
+            exit(1)
+        }
+        if parsed.maxRequestedRPM > c.maxRPM {
+            print("refused: S\(parsed.maxRequestedRPM) exceeds this machine's \(c.maxRPM) RPM limit — pass --unsafe to override")
+            exit(1)
+        }
+        guard !parsed.streamableLines.isEmpty else {
+            print("refused: nothing streamable"); exit(1)
+        }
+        // stream the canonical re-serialized line, never the raw input
+        line = parsed.streamableLines.joined(separator: "\n")
     }
     DispatchQueue.global().async {
         guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }

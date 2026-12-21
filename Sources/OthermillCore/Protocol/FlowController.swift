@@ -75,9 +75,15 @@ public struct FlowController: Sendable {
     public mutating func canSend(_ line: String, type: LineType) -> Int {
         if killFlag { return -1 }
         let wireLen = line.utf8.count + 1
+        // A line that cannot fit the RX window can NEVER be admitted, no
+        // matter how empty the buffer is. Return a dedicated reject code so
+        // the caller aborts the stream instead of blocking forever or
+        // silently skipping a move (issue 4).
+        if type != .feedholdRaw, wireLen > Self.pendingBytesMax { return -6 }
         // ARM: exact byte-boundary test — a line is admitted only if it fits
-        // entirely inside the unparsed window (review P0-8.1)
-        let armBufferFull = pendingBytes > 0 && pendingBytes + wireLen > Self.pendingBytesMax
+        // entirely inside the unparsed window (review P0-8.1 / issue 4:
+        // applies even when pendingBytes == 0)
+        let armBufferFull = pendingBytes + wireLen > Self.pendingBytesMax
         switch type {
         case .feedholdRaw:
             return 0
@@ -132,13 +138,17 @@ public struct FlowController: Sendable {
         }
         awaitingInitResponse = (type == .request)
         let wireLen = wirePayload.utf8.count
-        // AVR: every byte sent (raw M5/M30/{"qf"} included) consumes window
-        // (review P0-8.3); ARM: only buffered line-mode traffic counts.
+        // Every non-realtime byte sent consumes the window. On ARM this
+        // INCLUDES raw lines (M5, M30, {"estpc":""}): the firmware parses
+        // them and their footers subtract from pendingBytes, so not counting
+        // them made pendingBytes drift low and overrun the 255-byte buffer
+        // (issue 11). On AVR the char window already tracks every byte.
         if arch == .avr {
             charWindow = max(0, charWindow - wireLen)
+            if type != .feedholdRaw { pendingBytes += wireLen }
+        } else {
+            pendingBytes += wireLen
         }
-        guard type != .feedholdRaw else { return }
-        pendingBytes += wireLen
         if type == .motion { lineCredits = max(0, lineCredits - 1) }
     }
 

@@ -42,10 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let response = alert.runModal()
             if response == .alertSecondButtonReturn { return .terminateCancel }
         }
-        // halt WITHOUT retract on quit; disconnect synchronously so the port
-        // cannot close before M5 lands (review P2-6)
+        // disconnect() is the single halt path: feedhold + planner flush +
+        // raw M5 + bounded TIOCOUTQ drain before close (issue 3). No retract.
         if let c = model.rawController {
-            c.cancel(retractZ: false, reason: .estopActive)
             c.disconnect()
         } else {
             model.disconnect()

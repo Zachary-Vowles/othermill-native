@@ -319,6 +319,26 @@ public final class PosixSerialPort: @unchecked Sendable {
         }
     }
 
+    /// Bounded drain-then-close: polls `TIOCOUTQ` until the kernel TX queue
+    /// is empty or `timeout` elapses, then closes. Unlike `tcdrain` it can
+    /// never hang on a stalled USB CDC device, and unlike close()-then-drain
+    /// it actually lets queued bytes (the final M5) leave the port (issue 3).
+    public func drainAndClose(timeout: TimeInterval = 0.5) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            stateLock.lock()
+            let f = fd
+            let isClosed = closed
+            stateLock.unlock()
+            guard !isClosed, f >= 0 else { break }
+            var pending: Int32 = 0
+            if ioctl(f, UInt(TIOCOUTQ), &pending) != 0 { break }
+            if pending <= 0 { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        close()
+    }
+
     public func close() {
         stateLock.lock()
         let alreadyClosed = closed

@@ -50,6 +50,7 @@ public enum GCodeParser {
         var pos = SIMD3<Double>(0, 0, 0)
         var absolute = true
         var mm = true
+        var sawAbsoluteMove = false   // a positioning move in absolute mode (issue 13)
         var lastMotionMode: Int?    // modal G0–G3 continuation
 
         func coord(_ raw: Double, axis: Int) -> Double {
@@ -148,8 +149,28 @@ public enum GCodeParser {
 
             let words = canonical.map { ($0.letter, $0.value) }
 
+            // the REWRITTEN line is what goes on the wire; words joined with
+            // spaces and expanded numbers can exceed the raw-line limit
+            // (issue 4). Reject on the canonical length + newline.
+            let canonicalLine = canonical.map { $0.wireString }.joined(separator: " ")
+            if canonicalLine.utf8.count + 1 > 250 {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "rewritten line exceeds the 250-byte RX line limit"))
+                continue
+            }
+
             if words.contains(where: { $0.0 == "G" && $0.1 == 90 }) { absolute = true }
-            if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) { absolute = false }
+            if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) {
+                absolute = false
+                // incremental mode before any absolute positioning move: the
+                // real start point is wherever the tool currently is, so the
+                // preview and soft-limit pre-flight would be wrong (issue 13)
+                if !sawAbsoluteMove {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "G91 before the first absolute move — start position is unknown"))
+                    continue
+                }
+            }
             if words.contains(where: { $0.0 == "G" && $0.1 == 20 }) { mm = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 21 }) { mm = true }
 
@@ -160,13 +181,14 @@ public enum GCodeParser {
                 p.maxRequestedRPM = max(p.maxRequestedRPM, rpm)
             }
 
-            p.streamableLines.append(canonical.map { $0.wireString }.joined(separator: " "))
+            p.streamableLines.append(canonicalLine)
 
             let motionWord = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) }
             if let mw = motionWord { lastMotionMode = Int(mw.1) }
             let hasAxis = words.contains { "XYZ".contains($0.0) }
             let motion = motionWord.map { Int($0.1) } ?? lastMotionMode
             guard let m = motion, hasAxis else { continue }
+            if absolute { sawAbsoluteMove = true }
 
             var target = pos
             var got = false
