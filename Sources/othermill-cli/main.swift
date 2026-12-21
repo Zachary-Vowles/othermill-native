@@ -188,10 +188,17 @@ case "jog":
                 print("jog \(axis) by \(delta) mm (single step)")
                 try c.jogIncremental(axis: axis, delta: delta)
             }
-            Thread.sleep(forTimeInterval: 4.0) // let it move + report
+            // Round 11 P2-4: wait for the machine to go IDLE (bounded) — a
+            // fixed 4 s sleep disconnected mid-move on long jogs.
+            var waited = 0.0
+            while c.status.stat.isMoving, waited < 30 {
+                Thread.sleep(forTimeInterval: 0.2)
+                waited += 0.2
+            }
             c.disconnect()
         } catch {
             print("jog refused: \(error)")
+            c.disconnect()   // Round 11 P2-4: never leave the port open on refusal
         }
         semaphore.signal()
     }
@@ -215,6 +222,7 @@ case "home":
             }
         } catch {
             print("home refused: \(error)")
+            c.disconnect()   // Round 11 P2-4: never leave the port open on refusal
             semaphore.signal()
         }
     }
@@ -253,7 +261,10 @@ case "probe":
             semaphore.signal()
         }
     }
-    semaphore.wait()
+    // Round 11 P2-4: bounded wait — a lost prb report must not hang the CLI
+    // forever (the controller's own probe watchdog fails the completion, so
+    // 5 min covers the longest legal probe).
+    if semaphore.wait(timeout: .now() + 300) == .timedOut { print("probe timed out") }
 
 case "spindle":
     guard let machine = try? findMachine() else { exit(1) }

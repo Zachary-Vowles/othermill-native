@@ -51,9 +51,16 @@ public final class MachineController: @unchecked Sendable {
     private var _limits = MachineLimits()
     private var _limitsValid = false                     // tn/tm parsed from the machine
     private var _firmwareVersion: Double = 0
-    public private(set) var identityConfirmed = false    // valid fb seen before mutating init
-    public private(set) var initFailed = false
+    private var _identityConfirmed = false   // valid fb seen before mutating init
+    private var _initFailed = false
     private var _safetyTelemetrySeen = false             // sr carried ilck/safe/estp
+    private var _toolOffset: Double?
+    private var _cachedToolUUID: String?
+
+    public var identityConfirmed: Bool { lock.withLock { _identityConfirmed } }
+    public var initFailed: Bool { lock.withLock { _initFailed } }
+    public var toolOffset: Double? { lock.withLock { _toolOffset } }
+    public var cachedToolUUID: String? { lock.withLock { _cachedToolUUID } }
 
     public var flags: MachineFlags { lock.withLock { _flags } }
     public var status: StatusReport { lock.withLock { _status } }
@@ -61,8 +68,6 @@ public final class MachineController: @unchecked Sendable {
     public var limitsValid: Bool { lock.withLock { _limitsValid } }
     public var firmwareVersion: Double { lock.withLock { _firmwareVersion } }
     public var safetyTelemetrySeen: Bool { lock.withLock { _safetyTelemetrySeen } }
-    public private(set) var toolOffset: Double?
-    public private(set) var cachedToolUUID: String?
     private var estopWasActive = false
     private var seenLimitAxes: Set<String> = []
     /// Round 9 P0-2: bumped ONLY when a real {"qr":N} frame arrives. The
@@ -74,7 +79,28 @@ public final class MachineController: @unchecked Sendable {
     /// Round 10 P0-2: the highest qr count observed since connect — planner
     /// pools vary (24/28/32) across firmware builds; the empty-planner test
     /// uses min(plannerCredits, observedMaxQR) instead of a hard-coded 28.
+    /// Round 11 P0-1: updated ONLY while the machine is quiescent (an idle
+    /// qr reading IS the pool size; a qr read mid-cut is just free slots)
+    /// and never lets a bootstrap reading of 1-2 declare "empty".
     private var observedMaxQR = 0
+    /// True while disconnect() is tearing the session down — pump() must
+    /// not admit any queued line after this point (Round 11 P0-2).
+    private var sessionClosing = false
+    /// Round 11 P1-4: bumped on every parsed sr — the probe settle requires
+    /// a FRESH status report (post-retract) before declaring quiescence.
+    private var srEpoch = 0
+
+    /// Round 11 P0-3: the single empty-planner threshold used by EVERY
+    /// Hold-exit path (runHaltSteps, disconnect, emergencyHaltSync,
+    /// stopJogNow). A hard-coded 28 deadlocks Hold exit on 24-slot
+    /// firmware; a bootstrapped max(1, observedMaxQR) declared "empty" on
+    /// any qr >= 1 and resumed into buffered motion.
+    private func plannerEmptyThreshold() -> Int {
+        lock.withLock {
+            observedMaxQR >= 16 ? min(FlowController.plannerCredits, observedMaxQR)
+                                : FlowController.plannerCredits
+        }
+    }
 
     // Init handshake — explicit phases so `initialized` can never fire before
     // the configuration cascade finishes (review P1-2)
@@ -200,8 +226,8 @@ public final class MachineController: @unchecked Sendable {
         _status = StatusReport()
         _limitsValid = false
         pendingInitLines = 0
-        identityConfirmed = false
-        initFailed = false
+        _identityConfirmed = false
+        _initFailed = false
         _safetyTelemetrySeen = false
         initPhase = .idle
         seenLimitAxes.removeAll()
@@ -222,6 +248,9 @@ public final class MachineController: @unchecked Sendable {
         lock.lock()
         queue.removeAll()
         streaming = false
+        sessionClosing = false   // Round 11 P0-2: a fresh connect re-opens the pump
+        observedMaxQR = 0        // Round 11 P2-3: per-session planner baseline
+        qrResponseEpoch = 0
         streamFinished = nil
         pendingStreamCompletion = nil
         streamIdleWatchdog?.cancel()
@@ -271,6 +300,11 @@ public final class MachineController: @unchecked Sendable {
             port.close()
             return
         }
+        // Round 11 P0-2: tear the HOST session down FIRST and gate pump() —
+        // otherwise the qr poll during the halt sequence lets pump() stream
+        // fresh cutting moves right before `~` + port close.
+        lock.withLock { sessionClosing = true }
+        flushJobQueue(reason: .machineNotConnected)
         invalidateHalt()
         sendLineRaw("!\n")
         // Wait (bounded, ≤2.5 s) for feedhold deceleration to finish BEFORE
@@ -303,8 +337,9 @@ public final class MachineController: @unchecked Sendable {
             for _ in 0..<4 {
                 sendInit("qr")
                 Thread.sleep(forTimeInterval: 0.12)
+                let threshold = plannerEmptyThreshold()
                 let empty = lock.withLock { qrResponseEpoch > startQr &&
-                                            flow.lineCredits >= min(FlowController.plannerCredits, max(1, observedMaxQR)) }
+                                            flow.lineCredits >= threshold }
                 if empty { sendLineRaw("~\n"); break }
             }
         }
@@ -360,8 +395,8 @@ public final class MachineController: @unchecked Sendable {
         // cascade must run again, not skip straight past it (issue 5).
         lock.withLock {
             _safetyTelemetrySeen = false      // profile may change mid-session (round-4 P1-4)
-            identityConfirmed = false
-            initFailed = false
+            _identityConfirmed = false
+            _initFailed = false
             initPhase = .idle
             pendingInitLines = 0
         }
@@ -377,11 +412,11 @@ public final class MachineController: @unchecked Sendable {
         // Identity timeout: a device that never reports `fb` is not a mill.
         let deadline = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let confirmed = self.lock.withLock { self.identityConfirmed }
+            let confirmed = self.lock.withLock { self._identityConfirmed }
             guard !confirmed else { return }
             self.lock.withLock {
                 self.pendingInitLines = 0
-                self.initFailed = true
+                self._initFailed = true
                 self.initPhase = .failed
             }
             self.log("init failed: no firmware identity (fb) — refusing to configure", received: false)
@@ -616,8 +651,10 @@ public final class MachineController: @unchecked Sendable {
     /// True when a _status code should abort a stream (alarm/fatal classes).
     private static func isStreamFatal(_ code: Int) -> Bool {
         switch code {
-        case 0, 2, 3, 4, 5, 6: return false   // Round 10 P2-6: STAT_ERROR (1) aborts a stream
-        default: return code >= 9
+        case 0, 2, 3, 4, 5, 6: return false
+        // Round 11 P1-6: STAT_ERROR (1) must abort — the old `default:
+        // code >= 9` let it fall through as non-fatal (1 >= 9 == false).
+        default: return code == 1 || code >= 9
         }
     }
 
@@ -635,6 +672,9 @@ public final class MachineController: @unchecked Sendable {
     private func pumpLocked() -> (() -> Void)? {
         while true {
             lock.lock()
+            // Round 11 P0-2: once disconnect() starts tearing the session
+            // down, no queued line may reach the wire.
+            if sessionClosing { lock.unlock(); return nil }
             // Abort immediately if a safety interlock trips mid-stream (§7.3)
             if streaming, !flow.killFlag,
                _flags.interlock || _flags.estop || _flags.escRebooting {
@@ -643,7 +683,10 @@ public final class MachineController: @unchecked Sendable {
                 streamFinished = nil
                 queue.removeAll()
                 lock.unlock()
-                if let finished { finished(.failure(CoreError.safetyStop)) }
+                // Round 11 P1-3: async — pumpLock is still held until this
+                // function returns; a synchronous completion re-entering
+                // enqueue()/runProgram() would self-deadlock.
+                if let finished { DispatchQueue.global().async { finished(.failure(CoreError.safetyStop)) } }
                 return { [weak self] in
                     self?.cancel(retractZ: false, reason: .safetyStop)
                 }
@@ -690,7 +733,8 @@ public final class MachineController: @unchecked Sendable {
                 queue.removeAll()
                 lock.unlock()
                 log("oversize line exceeds the RX window — aborting", received: false)
-                if let finished { finished(.failure(CoreError.unsupported("line exceeds RX buffer"))) }
+                // Round 11 P1-3: async (pumpLock held — see safety-trip branch)
+                if let finished { DispatchQueue.global().async { finished(.failure(CoreError.unsupported("line exceeds RX buffer"))) } }
                 return { [weak self] in
                     self?.cancel(retractZ: false, reason: .unsupported("line exceeds RX buffer"))
                 }
@@ -754,7 +798,12 @@ public final class MachineController: @unchecked Sendable {
                 self._flags.interlock || self._flags.estop || self._flags.alarmed
             }
             if let owned = self.claimStreamIdleCompletion() {
-                owned(tripped ? .failure(CoreError.safetyStop) : .success(()))
+                // Round 11 P1-3: async — the watchdog fires on a global-queue
+                // thread, but completions must never run with controller
+                // internals in flight.
+                DispatchQueue.global().async {
+                    owned(tripped ? .failure(CoreError.safetyStop) : .success(()))
+                }
             }
         }
         streamIdleWatchdog = deadline
@@ -867,7 +916,12 @@ public final class MachineController: @unchecked Sendable {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
             qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
-            observedMaxQR = max(observedMaxQR, qr)
+            // Round 11 P0-1: only a quiescent reading reveals the true pool
+            // size — mid-cut readings (partially full planner) would let a
+            // later halt test pass against 2 buffered moves.
+            if status.stat == .ready || status.stat == .stop || status.stat == .end, !streaming {
+                observedMaxQR = max(observedMaxQR, qr)
+            }
             lock.unlock()
             shouldPump = true
         }
@@ -891,10 +945,10 @@ public final class MachineController: @unchecked Sendable {
         // sys → firmware version + identity
         if let sys = J.object(r, "sys"), let fb = J.number(sys, "fb"),
            fb > 0, fb < 10_000 {   // plausible TinyG/g2core build range (P1-8)
-            let wasConfirmed = lock.withLock { identityConfirmed }
+            let wasConfirmed = lock.withLock { _identityConfirmed }
             lock.lock()
             _firmwareVersion = fb
-            identityConfirmed = true
+            _identityConfirmed = true
             lock.unlock()
             if !wasConfirmed {
                 log("firmware identity: fb \(fb)", received: true)
@@ -927,7 +981,7 @@ public final class MachineController: @unchecked Sendable {
         // g55 → tool offset
         if let g55 = J.object(r, "g55"), let c = J.number(g55, "c") {
             lock.lock()
-            toolOffset = c
+            _toolOffset = c
             lock.unlock()
         }
         // jid → cached job id (4 words, trap-safe)
@@ -942,14 +996,18 @@ public final class MachineController: @unchecked Sendable {
             }
             if words.count == 4 {
                 lock.lock()
-                cachedToolUUID = words.joined(separator: "-")
+                _cachedToolUUID = words.joined(separator: "-")
                 lock.unlock()
             }
         }
         // init handshake: initializing clears only after the LAST cascade
-        // response — the identity probe does not count (review P1-2)
+        // response — the identity probe does not count (review P1-2).
+        // Round 11 P2-3: a solicited {"r":{"qr":N}} poll response is NOT a
+        // cascade line — it must not consume a pending slot (it fired "init
+        // complete" before RequestSettings/G21 G90 had landed).
+        let isQrPollResponse = r["qr"] != nil && r.count <= 2
         lock.lock()
-        if initPhase == .runningCascade, pendingInitLines > 0 {
+        if initPhase == .runningCascade, pendingInitLines > 0, !isQrPollResponse {
             pendingInitLines -= 1
             let done = pendingInitLines == 0
             lock.unlock()
@@ -963,7 +1021,9 @@ public final class MachineController: @unchecked Sendable {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
             qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
-            observedMaxQR = max(observedMaxQR, qr)
+            if status.stat == .ready || status.stat == .stop || status.stat == .end, !streaming {
+                observedMaxQR = max(observedMaxQR, qr)
+            }
             lock.unlock()
             pump = true
         }
@@ -1015,6 +1075,7 @@ public final class MachineController: @unchecked Sendable {
                 s.raw[k] = d
             }
         }
+        srEpoch &+= 1   // Round 11 P1-4: a fresh report landed
         if let stat = J.int(sr, "stat", in: 0...255) {
             s.stat = CombinedState(rawValue: stat) ?? .initializing
         }
@@ -1038,8 +1099,14 @@ public final class MachineController: @unchecked Sendable {
         let oldFlags = _flags
         // jobActive covers the planner TAIL DRAIN (streaming is already false
         // while up to 28 moves still execute) plus jog/probe/home (issue 2)
+        // Round 11 P1-7: a MANUALLY started spindle (no job streaming), a
+        // settling probe, and any claimed operation all count as "active" —
+        // cover-open/ESC must cancel and M5 them too.
         let jobActive = wasStreaming || pendingStreamCompletion != nil ||
-                        probeCompletion != nil || !oldFlags.idle || s.stat.isMoving
+                        probeCompletion != nil || probeSettleCompletion != nil ||
+                        activeOperation != .none ||
+                        (s.spindleState ?? 0) != 0 || s.spindleSpeed > 50 ||
+                        !oldFlags.idle || s.stat.isMoving
         var newFlags = _flags
         // "idle" ONLY in truly quiescent states — .alarm/.shutdown/.initializing
         // must hold the lockouts (review P0-4.4)
@@ -1104,10 +1171,10 @@ public final class MachineController: @unchecked Sendable {
         }
         if opFinished { releaseOperation() }
 
-        // Round 9 P2-2: only NUMERIC safety fields count — a {"safe":null}
-        // key present in the profile must not mark telemetry as seen.
+        // Round 9 P2-2 / Round 11 P1-7: only NUMERIC safety fields count,
+        // and the write is under the lock (it was previously after unlock).
         if J.int(sr, "ilck") != nil || J.int(sr, "safe") != nil || J.int(sr, "estp", in: 0...7) != nil {
-            _safetyTelemetrySeen = true
+            lock.withLock { _safetyTelemetrySeen = true }
         }
         // safety fields (§5.2) — abort any active stream the instant the
         // cover opens or the e-stop/ESC trips (NO locks held here)
@@ -1152,7 +1219,10 @@ public final class MachineController: @unchecked Sendable {
             if !snapshot.stat.isMoving, snapshot.stat != .hold {
                 if let finished = claimStreamIdleCompletion() {
                     let bad = (snapshot.stat == .alarm || snapshot.stat == .shutdown)
-                    finished(bad ? .failure(CoreError.safetyStop) : .success(()))
+                    // Round 11 P1-3: async — this runs on othermill.serial.read.
+                    DispatchQueue.global().async {
+                        finished(bad ? .failure(CoreError.safetyStop) : .success(()))
+                    }
                 }
             } else {
                 armStreamIdleWatchdog()
@@ -1251,13 +1321,20 @@ public final class MachineController: @unchecked Sendable {
         // and a superseded probe can never complete (gen guard).
         let settle = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            // Round 11 P1-4: require a status report that arrived AFTER the
+            // retract was queued (srEpoch) and a fully drained wire —
+            // otherwise the settle passed at t≈0 ms while G53 G0 Z still ran.
+            let baselineSrEpoch = self.lock.withLock { self.srEpoch }
             var settled = false
             for _ in 0..<60 {                        // ≤6 s; retract is ≤2 mm
                 if self.lock.withLock({ self.probeGeneration }) != gen { return }
                 if !self.isConnected { break }       // link gone: report failure below
-                let queueEmpty = self.lock.withLock { self.queue.isEmpty }
+                let (queueEmpty, pending, srNow) = self.lock.withLock {
+                    (self.queue.isEmpty, self.flow.pendingBytes, self.srEpoch)
+                }
                 let st = self.lock.withLock { self._status.stat }
-                if queueEmpty, !st.isMoving, st != .hold { settled = true; break }
+                if queueEmpty, pending == 0, srNow > baselineSrEpoch,
+                   !st.isMoving, st != .hold { settled = true; break }
                 Thread.sleep(forTimeInterval: 0.1)
             }
             self.lock.lock()
@@ -1367,11 +1444,12 @@ public final class MachineController: @unchecked Sendable {
             flow.lineCredits = 0
             return qrResponseEpoch
         }
+        let threshold = plannerEmptyThreshold()
         for _ in 0..<4 {
             sendInit("qr")
             Thread.sleep(forTimeInterval: 0.12)
             let empty = lock.withLock { qrResponseEpoch > startQr &&
-                                        flow.lineCredits >= FlowController.plannerCredits }
+                                        flow.lineCredits >= threshold }
             if empty {
                 _ = sendLineRaw("~\n")               // nothing buffered: safe
                 break
@@ -1395,8 +1473,19 @@ public final class MachineController: @unchecked Sendable {
         refreshStatus()
     }
 
-    /// Cycle resume `~\n`.
-    public func resume() { sendLineRaw("~\n") }
+    /// Cycle resume `~\n` — Round 11 P1-10: gated. A `~` while an E-stop is
+    /// latched, the cover is open, an alarm is up, or the machine is not in
+    /// Hold would resume motion into the hazard that tripped it.
+    public func resume() {
+        let f = flagsSnapshot()
+        let st = lock.withLock { _status.stat }
+        guard isConnected, !f.estop, !f.interlock, !f.escRebooting, !f.alarmed,
+              st == .hold else {
+            log("resume refused (safety gate: hold/estop/interlock/alarm)", received: false)
+            return
+        }
+        sendLineRaw("~\n")
+    }
 
     /// Real firmware-level stop: feedhold `!` → planner flush (`%` on ARM,
     /// `{"qf":""}` on AVR) → raw out-of-band `M5` after decel → optional
@@ -1564,8 +1653,9 @@ public final class MachineController: @unchecked Sendable {
                 sendInit("qr")
                 Thread.sleep(forTimeInterval: 0.15)
                 guard haltStepValid(epoch) else { return }
+                let threshold = plannerEmptyThreshold()
                 if lock.withLock({ qrResponseEpoch > startQrEpoch &&
-                                   flow.lineCredits >= min(FlowController.plannerCredits, max(1, observedMaxQR)) }) {
+                                   flow.lineCredits >= threshold }) {
                     plannerEmpty = true
                     break
                 }
@@ -1603,6 +1693,12 @@ public final class MachineController: @unchecked Sendable {
         }
         guard haltStepValid(epoch) else { return }
 
+        // Round 11 P1-2: restore metric/absolute BEFORE the retract — a
+        // G91-aborted job otherwise runs "G53 G0 Z0" as an incremental
+        // delta (cutter stays buried in the workpiece). Both go out RAW:
+        // enqueue() would pump(), and a wedged link whose writes time out
+        // re-enters cancel() from writeLine → infinite halt loop (R10 P1-5).
+        sendLineRaw("G21 G90\n")
         // Retract is re-evaluated AT EXECUTION TIME (issue 1): never rapid Z
         // with the cover open, e-stop latched, alarm, init, or still moving.
         if wantsRetract {
@@ -1610,22 +1706,15 @@ public final class MachineController: @unchecked Sendable {
             let (alarmed, st) = lock.withLock { (_flags.alarmed, _status.stat) }
             if f.homed, !f.estop, !f.interlock, !f.escRebooting, !alarmed,
                !f.initializing, !st.isMoving {
-                enqueue([("G53 G0 Z0", .gcode)])
+                sendLineRaw("G53 G0 Z0\n")
             }
         }
         lock.lock()
         if haltEpoch == epoch { haltWork = nil }
         lock.unlock()
         // Round 9 P0-6: the flush discards whatever trailing modal-restore
-        // lines the aborted program still had queued — a cancelled G20/G91
-        // job otherwise leaves the firmware in inch/incremental mode, and
-        // the next jog/origin write then misinterprets every coordinate.
-        // Re-assert metric/absolute unconditionally after EVERY halt (the
-        // old code restored only on probe aborts). Two harmless words.
-        // Round 10 P1-5: sent RAW (sendLineRaw) — enqueue() would pump(),
-        // and a wedged link whose writes all time out would re-enter
-        // cancel() from writeLine → infinite halt loop.
-        sendLineRaw("G21 G90\n")
+        // lines the aborted program still had queued — the raw G21 G90
+        // above re-asserts metric/absolute after EVERY halt.
         // final _status refresh AFTER all halt bytes (issue 16) — raw, for
         // the same loop-avoidance reason.
         sendInit("sr")
@@ -1639,7 +1728,10 @@ public final class MachineController: @unchecked Sendable {
         let finished = streamFinished
         streamFinished = nil
         lock.unlock()
-        if wasStreaming { finished?(.failure(reason)) }
+        // Round 11 P1-3: async — this runs on the serial read thread (estop)
+        // and a synchronous completion calling disconnect() would starve
+        // sr/qr delivery during the halt.
+        if wasStreaming { DispatchQueue.global().async { finished?(.failure(reason)) } }
     }
 
     @discardableResult
@@ -1659,6 +1751,17 @@ public final class MachineController: @unchecked Sendable {
     /// Set work origin: G10 L2 P<coord> (§6.3) — metric + absolute enforced,
     /// only provided axes are emitted.
     public func setWorkOrigin(coord: Int, x: Double?, y: Double?, z: Double?) {
+        // Round 11 P2-3: G55-C are the tool-LENGTH cache and G57-G58 the
+        // bracket cache — a bad coord silently overwrites safety-relevant
+        // offsets, and a non-finite value serializes as 0.
+        guard (1...6).contains(coord) else {
+            log("setWorkOrigin refused: coord \(coord) outside G55…G59", received: false)
+            return
+        }
+        guard [x, y, z].allSatisfy({ $0.map { $0.isFinite } ?? true }) else {
+            log("setWorkOrigin refused: non-finite coordinate", received: false)
+            return
+        }
         var lines = ["G21 G90"]
         lines += templates.setWorkOrigin(coord: coord, x: x, y: y, z: z)
         enqueue(lines.map { ($0, LineType.gcode) })
@@ -1901,7 +2004,7 @@ public final class MachineController: @unchecked Sendable {
         if _flags.interlock { throw CoreError.interlockOpen }
         if _flags.escRebooting { throw CoreError.estopActive }
         if _flags.initializing { throw CoreError.unsupported("machine is initializing") }
-        if initFailed { throw CoreError.unsupported("machine identity not confirmed") }
+        if _initFailed { throw CoreError.unsupported("machine identity not confirmed") }
         // Round 8 P0-4, narrowed Round 9 P1-1: MachineFlags.interlock/.estop
         // default to FALSE (safe). ONLY the Type 2 (.armOpenMoko) sr profile
         // carries ilck/safe/estp — Type 1 (AVR) AND Type 3 (.armAtmel) take
@@ -1989,7 +2092,7 @@ public final class MachineController: @unchecked Sendable {
         if f.interlock { throw CoreError.interlockOpen }
         if f.escRebooting { throw CoreError.estopActive }
         if f.initializing { throw CoreError.unsupported("machine is initializing") }
-        if lock.withLock({ initFailed }) { throw CoreError.unsupported("machine identity not confirmed") }
+        if lock.withLock({ _initFailed }) { throw CoreError.unsupported("machine identity not confirmed") }
         // Round 8 P0-4 / Round 9 P1-1: same gate as tryBeginOperation —
         // Type 2 only (Type 1/3 profiles carry no safety telemetry at all).
         if machine.type == .armOpenMoko, !lock.withLock({ _safetyTelemetrySeen }) {
@@ -2035,6 +2138,11 @@ public final class MachineController: @unchecked Sendable {
             func stale() -> Bool {
                 !self.isConnected || !self.lock.withLock { self.jogResumeEpoch == myEpoch }
             }
+            // Round 11 P1-1: the claim releases on EVERY exit path (unless
+            // superseded — the epoch guard means a newer claim owns it now),
+            // and the QR loop re-checks staleness so an E-Stop landing
+            // mid-poll can never be followed by our `~`.
+            defer { if !stale() { self.releaseOperation() } }
             if stale() { return }
             Thread.sleep(forTimeInterval: 0.15)      // deceleration settle
             if stale() { return }
@@ -2066,14 +2174,17 @@ public final class MachineController: @unchecked Sendable {
             let startQr = self.lock.withLock { self.qrResponseEpoch }
             var plannerEmpty = false
             for _ in 0..<4 {
+                if stale() { return }   // Round 11 P1-1: E-stop mid-poll
                 self.sendInit("qr")
                 Thread.sleep(forTimeInterval: 0.12)
+                let threshold = self.plannerEmptyThreshold()
                 if self.lock.withLock({ self.qrResponseEpoch > startQr &&
-                                        self.flow.lineCredits >= min(FlowController.plannerCredits, max(1, self.observedMaxQR)) }) {
+                                        self.flow.lineCredits >= threshold }) {
                     plannerEmpty = true
                     break
                 }
             }
+            if stale() { return }
             guard plannerEmpty else {
                 self.log("jog stop: planner not confirmed empty — machine stays in Hold", received: false)
                 self.refreshStatus()
@@ -2081,10 +2192,8 @@ public final class MachineController: @unchecked Sendable {
             }
             self.resume()
             self.refreshStatus()
-            // Round 10 P2-2: the claim releases AFTER the flush/resume
-            // completes — releasing at entry allowed a new jog to start
-            // mid-teardown of the old one.
-            self.releaseOperation()
+            // Round 10 P2-2 / Round 11 P1-1: the claim releases here AND via
+            // the defer on every early-return path.
         }
         lock.lock()
         jogResumeWork = work

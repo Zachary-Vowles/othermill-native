@@ -13,7 +13,10 @@ struct OthermillApp: App {
         }
         .windowStyle(.automatic)
         .commands {
-            CommandGroup(replacing: .newItem) {
+            // Round 11 P1-9: AFTER (not replacing) .newItem — Cmd-N keeps
+            // working so a closed window can be reopened instead of leaving
+            // a headless app running with the mill cutting.
+            CommandGroup(after: .newItem) {
                 Button("Open G-code…") { model.openGCodePanel = true }
                     .keyboardShortcut("o")
             }
@@ -74,6 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Quitting mid-cut must halt the machine first (review P0-3.4).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, model.connected else { return .terminateNow }
+        // Round 11 P1-9: if no main window remains visible, offering Cancel
+        // leaves a headless app with no E-Stop UI — halt unconditionally.
+        let hasMainWindow = NSApp.windows.contains {
+            $0.isVisible && !($0 is NSPanel) && $0.sheetParent == nil
+        }
         // Round 10 P1-1: jogging/homing (idle flag false, continuous jog
         // active) is an active machine state even when nothing streams.
         if model.streaming || model.spindleRunning || model.probing ||
@@ -82,10 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alert.messageText = "A job appears to be active."
             alert.informativeText = "Quit anyway? The spindle will be stopped and the planner flushed before exit."
             alert.addButton(withTitle: "Stop Machine & Quit")
-            alert.addButton(withTitle: "Cancel")
+            if hasMainWindow {
+                alert.addButton(withTitle: "Cancel")
+            }
             alert.alertStyle = .warning
             let response = alert.runModal()
-            if response == .alertSecondButtonReturn { return .terminateCancel }
+            if hasMainWindow, response == .alertSecondButtonReturn { return .terminateCancel }
         }
         // disconnect() is the single halt path: feedhold + planner flush +
         // raw M5 + bounded TIOCOUTQ drain before close (issue 3). No retract.

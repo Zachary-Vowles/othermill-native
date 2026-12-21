@@ -153,6 +153,7 @@ final class AppModel: ObservableObject {
                 self?.probing = false                 // Round 10 P2-2
                 self?.continuousJogActive = false     // Round 10 P2-2
                 self?.lastProbeZ = nil                // Round 10 P2-2: stale probe height must not survive
+                self?.flags = MachineFlags()          // Round 11 P2-1: stale safety pills offline
                 self?.v1SafetyAcknowledged = false    // Round 8 P0-4: re-acknowledge per session
                 self?.updateSleepLock()   // release the assertion (review P2-3)
                 self?.appendLog("-- disconnected: \(reason) --", received: false)
@@ -179,6 +180,7 @@ final class AppModel: ObservableObject {
         v1SafetyAcknowledged = false
         lastProbeZ = nil
         status = StatusReport()
+        flags = MachineFlags()   // Round 11 P2-1: stale Cover Open / E-Stop pills offline
         updateSleepLock()
         appendLog("-- disconnected --", received: false)
     }
@@ -410,10 +412,11 @@ final class AppModel: ObservableObject {
         guard motionAllowed, let c = controller else { return }
         probing = true
         updateSleepLock()
-        // Round 10 P2-5: the default -50 mm travel fails out-of-the-box on
-        // a 35 mm Z envelope — clamp to the loaded limits.
+        // Round 10 P2-5 / Round 11 P2-1: clamp travel to the loaded limits,
+        // but NEVER positive — a positive distance is rejected downstream,
+        // so a too-low startZ fails explicitly instead.
         let limsMinZ = limits.min.z
-        let clampedDistance = max(probeDistance, limsMinZ - probeStartZ + 1.0)
+        let clampedDistance = min(-1.0, max(probeDistance, limsMinZ - probeStartZ + 1.0))
         c.probeZ(startZ: probeStartZ, distance: clampedDistance, speed: probeSpeed) { [weak self] result in
             Task { @MainActor in
                 self?.probing = false
@@ -430,8 +433,12 @@ final class AppModel: ObservableObject {
     }
 
     func setWorkOriginZFromProbe() {
-        guard flags.idle, !streaming, !probing else {
-            appendLog("Set Z = 0 blocked: machine is moving", received: false)
+        // Round 11 P2-1: same safety envelope as zeroAxis — a stale probe
+        // height must never become a work origin on an un-homed/alarming
+        // machine, and a zeroed lastProbeZ (safety trips) blocks it.
+        guard connected, flags.homed, flags.idle, !streaming, !probing,
+              !flags.alarmed, !flags.interlock, !flags.estop else {
+            appendLog("Set Z = 0 blocked: machine must be homed, idle and safe", received: false)
             return
         }
         guard let c = controller, let z = lastProbeZ else { return }
@@ -699,14 +706,22 @@ final class AppModel: ObservableObject {
                 let killer = DispatchWorkItem {
                     if proc.isRunning { proc.terminate() }
                 }
+                let hardKiller = DispatchWorkItem {
+                    // Round 11 P2-2: SIGTERM is not enough for a process
+                    // wedged in CGAL — escalate to SIGKILL after 2 s.
+                    if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
-                defer { killer.cancel() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 122, execute: hardKiller)
+                defer { killer.cancel(); hardKiller.cancel() }
                 // drain BEFORE waitUntilExit (pipe deadlock) — bounded at 1 MB
-                // (review round-3 P1-4)
+                // (review round-3 P1-4). Round 11 P2-2: read(upToCount:)
+                // instead of availableData (uncatchable ObjC exception on a
+                // closed handle) with bounded chunks.
                 var collected = Data()
                 let h = pipe.fileHandleForReading
                 while collected.count < 1_000_000 {
-                    let chunk = h.availableData
+                    let chunk = (try? h.read(upToCount: 65_536)) ?? Data()
                     if chunk.isEmpty { break }
                     collected.append(chunk)
                 }
@@ -770,12 +785,16 @@ final class AppModel: ObservableObject {
     /// the ARM sr profile; review P1-3), falling back to ofsx/y/z on profiles
     /// that never report posx/y/z.
     var workOrigin: SIMD3<Double> {
-        if status.raw["posx"] != nil || status.raw["posy"] != nil || status.raw["posz"] != nil {
-            return SIMD3(status.mpos.x - status.pos.x,
-                         status.mpos.y - status.pos.y,
-                         status.mpos.z - status.pos.z)
+        // Round 11 P2-1: PER-AXIS source choice — a partial delta sr that
+        // reports only posz must not mix mpos−pos (fresh) with ofs (stale)
+        // on the other axes.
+        func axis(_ m: Double, _ p: Double, _ key: String, _ fallback: Double) -> Double {
+            status.raw[key] != nil ? m - p : fallback
         }
-        return SIMD3(status.raw["ofsx"] ?? 0, status.raw["ofsy"] ?? 0, status.raw["ofsz"] ?? 0)
+        return SIMD3(
+            axis(status.mpos.x, status.pos.x, "posx", status.raw["ofsx"] ?? 0),
+            axis(status.mpos.y, status.pos.y, "posy", status.raw["ofsy"] ?? 0),
+            axis(status.mpos.z, status.pos.z, "posz", status.raw["ofsz"] ?? 0))
     }
 
     /// Cutting diameter (mm) from the tool profile. The profile lists points

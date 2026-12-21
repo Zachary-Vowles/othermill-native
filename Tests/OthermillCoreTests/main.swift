@@ -401,14 +401,21 @@ do {
     check(abs(legal91.bounds.max.x - 10) < 1e-6, "legal G91 is incremental (maxX == 10)")
 
     // ---- P1-1b: off-circle arc endpoints are refused (spiral guard)
-    let goodArc = GCodeParser.parse("G2 X10 Y0 I5 J0")     // r_start == r_end == 5
+    // Round 11 P0-4: arcs require X+Y positioned by a PRIOR move (the arc's
+    // own endpoint words do not vouch for the unknown start origin).
+    let goodArc = GCodeParser.parse("G0 X0 Y0\nG2 X10 Y0 I5 J0")   // r_start == r_end == 5
     check(goodArc.rejected.isEmpty, "on-circle arc accepted")
-    let spiral = GCodeParser.parse("G2 X150 Y0 I5 J0")     // r_end 145 vs r_start 5
+    let spiral = GCodeParser.parse("G0 X0 Y0\nG2 X150 Y0 I5 J0")   // r_end 145 vs r_start 5
     check(!spiral.rejected.isEmpty, "off-circle arc endpoint rejected (spiral refused)")
     check(spiral.rejected.first?.reason.contains("off-circle") == true, "spiral rejection reason names radius mismatch")
     // tolerance: CAM rounding noise within 0.05 mm still passes
-    let nearArc = GCodeParser.parse("G2 X10.04 Y0 I5 J0")
+    let nearArc = GCodeParser.parse("G0 X0 Y0\nG2 X10.04 Y0 I5 J0")
     check(nearArc.rejected.isEmpty, "arc within 0.05 mm tolerance accepted")
+    // Round 11 P0-4: a line-1 arc (no prior positioning) is rejected
+    let nakedArc = GCodeParser.parse("G2 X10 Y0 I5 J0")
+    check(!nakedArc.rejected.isEmpty, "line-1 arc rejected (unknown start origin)")
+    check(nakedArc.rejected.first?.reason.contains("center offset origin unknown") == true,
+          "line-1 arc rejection names the unknown origin")
 
     // ---- P1-1c: duplicate words and conflicting modal codes are rejected
     check(!GCodeParser.parse("G1 X10 X200").rejected.isEmpty, "duplicate X word rejected")
@@ -467,6 +474,24 @@ do {
         check(lib.tools.contains { $0.isMillable }, "at least one millable tool remains")
     }
 }
+print("== Round 11 (round-3 audit: signed zero, observedMaxQR semantics) regressions ==")
+do {
+    // P0-4: IEEE-754 signed zero must not collapse a full-circle sweep —
+    // "G3 X0 Y-0 I1000 J0" spans a 2000 mm circle and the bounds must show it.
+    let signedZero = GCodeParser.parse("G0 X0 Y0\nG3 X0 Y-0 I1000 J0")
+    check(signedZero.rejected.isEmpty, "signed-zero full-circle arc accepted")
+    check(abs(signedZero.bounds.max.x - 2000) < 1e-6, "signed-zero full circle BOUNDED (max.x == 2000)")
+    check(abs(signedZero.bounds.min.y + 1000) < 1e-6 && abs(signedZero.bounds.max.y - 1000) < 1e-6,
+          "signed-zero full circle BOUNDED (y ±1000)")
+
+    // P1-5: cardinal extrema inside a partial arc are captured exactly —
+    // a quarter arc from (0,0) around center (10,0) to (10,10) peaks at
+    // y = 10 only if the 90° cardinal is included (chords undershoot).
+    let quarter = GCodeParser.parse("G0 X0 Y0\nG3 X10 Y10 I10 J0")
+    check(quarter.rejected.isEmpty, "quarter arc accepted")
+    check(abs(quarter.bounds.max.y - 10) < 0.5, "cardinal extremum captured (max.y ≈ 10, chords alone ≈ 9.6)")
+}
+print("")
 print("== Round 9 (round-1 audit: deadlock, arcs, G91 axes, modal reset) regressions ==")
 do {
     // P0-4: bare full-circle arc (G2 I… J…, no X/Y/Z) must be validated AND

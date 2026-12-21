@@ -567,12 +567,11 @@ struct ContentView: View {
                         Label("Resume", systemImage: "play.circle")
                     }
                     .buttonStyle(.bordered)
-                    // Round 10 P2-4: a cancel() can leave the machine in
-                    // Hold (planner not confirmed empty) — the operator
-                    // needs a Resume path out of it.
-                    .disabled(!model.streaming &&
-                              !(model.connected && model.status.stat == .hold &&
-                                !model.flags.interlock && !model.flags.estop && !model.flags.alarmed))
+                    // Round 10 P2-4 / Round 11 P1-10: Resume requires the
+                    // machine to actually be in Hold with every safety state
+                    // clear — streaming alone never enables it.
+                    .disabled(model.flags.estop || model.flags.interlock ||
+                              model.flags.alarmed || model.status.stat != .hold)
                 }
             }
             .padding(6)

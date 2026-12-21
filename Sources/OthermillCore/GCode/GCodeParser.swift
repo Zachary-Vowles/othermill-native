@@ -281,6 +281,10 @@ public enum GCodeParser {
                 p.streamableLines.append(canonicalLine)   // non-motion line: stream unchanged
                 continue
             }
+            // Round 11 P0-4: snapshot BEFORE inserting this line's words —
+            // an arc's own X/Y endpoints must not vouch for their own start
+            // origin (the arc START is still wherever the machine sits).
+            let positionedBeforeLine = sawAbsoluteAxes
             if absolute {
                 sawAbsoluteMove = true
                 for (letter, _) in words where "XYZ".contains(letter) {
@@ -317,12 +321,12 @@ public enum GCodeParser {
 
             var arcRejected = false
             if m == 2 || m == 3 {
-                // Round 10 P1-3: I/J offsets are ALWAYS incremental from the
-                // CURRENT physical X/Y (even in G90) — if either axis was
-                // never positioned in absolute mode, the parser's (0,0)
-                // origin is fiction and the bounds are wrong by the real
-                // offset. Require both axes positioned before ANY arc.
-                if !sawAbsoluteAxes.isSuperset(of: ["X", "Y"]) {
+                // Round 10 P1-3 / Round 11 P0-4: I/J offsets are ALWAYS
+                // incremental from the CURRENT physical X/Y (even in G90) —
+                // if either axis was not positioned by a PRIOR move, the
+                // parser's origin is fiction and the bounds are wrong by the
+                // real offset. This line's own endpoint words do NOT count.
+                if !positionedBeforeLine.isSuperset(of: ["X", "Y"]) {
                     p.rejected.append((idx, String(t.prefix(120)),
                                        "arc before X and Y are absolutely positioned — center offset origin unknown"))
                     arcRejected = true
@@ -357,7 +361,11 @@ public enum GCodeParser {
                     let start = SIMD2<Double>(pos.x, pos.y)
                     let a0 = atan2(start.y - center.y, start.x - center.x)
                     var a1 = atan2(target.y - center.y, target.x - center.x)
-                    let full = abs(a1 - a0) < 1e-9
+                    // Round 11 P0-4: detect full circles by EUCLIDEAN
+                    // endpoint distance, not angle equality — signed-zero
+                    // angles (atan2 ±π) made abs(a1-a0) read 2π for a
+                    // start==end arc and collapsed the sweep.
+                    let full = simd_length(SIMD2<Double>(pos.x - target.x, pos.y - target.y)) < 1e-6
                     if m == 2 && (a1 > a0 || full) { a1 -= 2 * .pi }      // CW
                     if m == 3 && (a1 < a0 || full) { a1 += 2 * .pi }      // CCW
                     let sweep = full ? 2 * .pi : abs(a1 - a0)
@@ -373,20 +381,21 @@ public enum GCodeParser {
                                                           rapid: false, line: idx))
                         prev = pt
                     }
-                    // Round 10 P2-1: chords under-approximate the arc —
-                    // include any cardinal angle (0, 90, 180, 270°) inside
-                    // the sweep exactly, so radial extrema (up to ~0.34 mm
-                    // at r=70) stay inside the reported bounds.
+                    // Round 10 P2-1 / Round 11 P1-5: chords under-approximate
+                    // the arc by up to r·(1−cos(5.625°)) ≈ 0.34 mm at r=70.
+                    // Add ZERO-LENGTH segments at the TRUE cardinal angles
+                    // strictly inside the sweep — invisible in the preview
+                    // (no chord is drawn), but they carry the exact radial
+                    // extrema into the bounds.
                     let lo = min(a0, a1)
                     let hi = max(a0, a1)
-                    var cardinal = lo
-                    while cardinal <= hi {
+                    var cardinal = (lo / (.pi / 2)).rounded(.up) * (.pi / 2)
+                    while cardinal < hi {
                         var pt = center
                         pt.x += r * cos(cardinal)
                         pt.y += r * sin(cardinal)
-                        p.segments.append(ToolpathSegment(from: prev, to: pt,
+                        p.segments.append(ToolpathSegment(from: pt, to: pt,
                                                           rapid: false, line: idx))
-                        prev = pt
                         cardinal += .pi / 2
                     }
                     // Round 8 P1-1: close the arc AT the endpoint so bounds
@@ -453,7 +462,11 @@ public enum GCodeParser {
             guard let l = letter else { return num.isEmpty }
             guard !num.isEmpty else { return false }        // bare letter
             guard let v = Double(num), v.isFinite else { return false }  // malformed number
-            out.append(LexWord(letter: l, value: v))
+            // Round 11 P0-4: normalize -0.0 to +0.0 — IEEE-754 signed zero
+            // survives atan2 asymmetrically (atan2(-0.0, x) = -π vs +π),
+            // which collapsed a full-circle arc's sweep to zero.
+            let norm = v == 0 ? 0.0 : v
+            out.append(LexWord(letter: l, value: norm))
             num = ""
             return true
         }

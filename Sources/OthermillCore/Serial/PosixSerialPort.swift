@@ -164,9 +164,13 @@ public final class PosixSerialPort: @unchecked Sendable {
                 // EOF: USB device unplugged — report instead of spinning
                 reportDisconnected("USB device removed (\(path))")
             } else if errno != EAGAIN {
-                onError?("read error: \(errno)")
-                if errno == ENXIO || errno == EIO || errno == ENODEV {
-                    reportDisconnected("I/O error \(errno) (\(path))")
+                // Round 11 P1-8: snapshot errno FIRST — onError interpolation
+                // (and anything it calls) can clobber the thread-local errno
+                // before the USB-disconnect classification runs.
+                let err = errno
+                onError?("read error: \(err)")
+                if err == ENXIO || err == EIO || err == ENODEV {
+                    reportDisconnected("I/O error \(err) (\(path))")
                 }
             }
             return
@@ -247,9 +251,12 @@ public final class PosixSerialPort: @unchecked Sendable {
                     // CPU for the full 2 s deadline.
                     usleep(2_000)
                 } else if n < 0 {
-                    if errno == EAGAIN || errno == EINTR { usleep(2_000); continue }
-                    if errno == ENXIO || errno == EIO || errno == ENODEV {
-                        reportDisconnected("write I/O error \(errno)")
+                    // Round 11 P1-8: snapshot errno before any call that
+                    // could clobber it.
+                    let err = errno
+                    if err == EAGAIN || err == EINTR { usleep(2_000); continue }
+                    if err == ENXIO || err == EIO || err == ENODEV {
+                        reportDisconnected("write I/O error \(err)")
                     }
                     return
                 }
