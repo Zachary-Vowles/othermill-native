@@ -11,6 +11,7 @@ vendor application for firmware updates.
 This was a quick rewrite, as the current latest version of Bantam Tools for Apple Silicon does not work with my old mill. When I emailed, I was advised to use the legacy software which only works via Rosetta 2 (for which support will be ended after Golden Gate 27.0.1).
 
 THIS IS AS OF YET UNTESTED, SO USE AT YOUR OWN RISK!
+(I just let Qwen35b take free reign)
 
 ## Download
 
