@@ -484,8 +484,13 @@ final class AppModel: ObservableObject {
         // targets, create and verify writable — generated .ngc files are
         // KEPT there instead of vanishing with a temp dir.
         let trimmed = outDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let outPath = ((trimmed.isEmpty ? NSHomeDirectory() + "/othermill-pcb" : trimmed) as NSString)
+        let expanded = ((trimmed.isEmpty ? NSHomeDirectory() + "/othermill-pcb" : trimmed) as NSString)
             .expandingTildeInPath
+        // Round 7 P2-1: canonicalize so a relative outDir can never leak
+        // into the pcb2gcode argv as a flag-like token ("-"… etc.).
+        // standardizedFileURL resolves relative paths against cwd and
+        // strips "." / ".." components.
+        let outPath = URL(fileURLWithPath: expanded).standardizedFileURL.path
         guard outPath != "/" else {
             pcbMessage = "refusing to write output to /"
             return

@@ -303,8 +303,9 @@ public enum GCodeParser {
                 letter = ch
             } else if ch.isNumber || ch == "." {
                 num.append(ch)
-            } else if ch == "-" {
-                // minus only valid as the first char of a number
+            } else if ch == "-" || ch == "+" {
+                // sign only valid as the first char of a number
+                // (Round 7 P2-1: CAM output emits explicit `+` as well)
                 if !num.isEmpty { return nil }
                 num.append(ch)
             } else {

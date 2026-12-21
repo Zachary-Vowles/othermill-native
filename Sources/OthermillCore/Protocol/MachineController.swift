@@ -88,6 +88,11 @@ public final class MachineController: @unchecked Sendable {
     enum ActiveOperation: Equatable { case none, jogging, homing, probing }
     private var activeOperation: ActiveOperation = .none
     private var sawOperationMotion = false
+    /// Round 7 P1-1: a claim that is never released by a status edge must
+    /// self-expire — a missed `stat == .jog` edge (tiny step that completes
+    /// between two sr reports) can no longer wedge the controller.
+    private var opWatchdog: DispatchWorkItem?
+    private var opWatchdogStarted = Date.distantPast
     /// Two-edge homing completion (issue 17): require the MCU to actually
     /// START homing before a stale `sr.home == 1` may complete the cycle.
     private var homingInProgress = false
@@ -202,6 +207,9 @@ public final class MachineController: @unchecked Sendable {
         onceHandlers.removeAll()
         activeOperation = .none
         sawOperationMotion = false
+        opWatchdog?.cancel()
+        opWatchdog = nil
+        opWatchdogStarted = .distantPast
         homingInProgress = false
         sawHomingStart = false
         configReadCompletion = nil
@@ -397,14 +405,20 @@ public final class MachineController: @unchecked Sendable {
         probeCompletion = nil
         let jogResume = jogResumeWork
         jogResumeWork = nil
-        lock.unlock()
-        wd?.cancel()
-        jogResume?.cancel()
+        // Round 7 P0-1: these four mutations USED to run between two
+        // unmatched lock.unlock() calls — every e-stop / Ctrl-C / disconnect
+        // double-unlocked the NSLock (ownership fault) and raced the
+        // operation/homing state. Reset them inside the critical section.
         activeOperation = .none
         sawOperationMotion = false
+        opWatchdog?.cancel()
+        opWatchdog = nil
+        opWatchdogStarted = .distantPast
         homingInProgress = false
         sawHomingStart = false
         lock.unlock()
+        wd?.cancel()
+        jogResume?.cancel()
         if let streamDone { streamDone(.failure(reason)) }
         if let streamNow { streamNow(.failure(reason)) }
         if let probeDone { probeDone(.failure(reason)) }
@@ -1187,6 +1201,12 @@ public final class MachineController: @unchecked Sendable {
             guard isConnected else { return false }
             let st = lock.withLock { status.stat }
             if st == .hold || st == .stop || st == .end { return true }
+            // Round 7 P1-2: a QUIESCENT machine (idle/ready — spindle on,
+            // axes stopped, or the axes already at rest) never enters Hold
+            // from `!`, so waiting for Hold burns the full deadline before
+            // the M5 lands. Nothing is decelerating; there is nothing to
+            // wait for (mirrors runHaltSteps' exit condition).
+            if !st.isMoving && st != .initializing { return true }
             Thread.sleep(forTimeInterval: 0.05)
         }
         log("halt settle timeout (\(Int(timeout))s) — sending M5 without Hold/Stop confirmation", received: false)
@@ -1336,10 +1356,13 @@ public final class MachineController: @unchecked Sendable {
     }
 
     public func spindleOn(rpm: Int) throws {
-        // never start a tool while a probe/homing cycle is descending, and
-        // never while a job streams (issue 18)
-        if lock.withLock({ activeOperation != .none || streaming }) {
-            throw CoreError.unsupported("another operation is active — spindle refused")
+        // Round 7 P0-2: the FULL safety gate is mandatory before a spindle —
+        // connected, no e-stop, cover closed, no ESC fault, init complete,
+        // homed, idle, no alarm, no active operation, not streaming.
+        // (issue 18 claim + cover/estop/homing gates restored)
+        try guardSafeToMove()
+        if lock.withLock({ streaming }) {
+            throw CoreError.unsupported("job already streaming — spindle refused")
         }
         guard rpm > 0, rpm <= maxRPM else {
             throw CoreError.unsupported("RPM \(rpm) outside 1…\(maxRPM) for this machine")
@@ -1365,11 +1388,27 @@ public final class MachineController: @unchecked Sendable {
         do {
             guard target.isFinite else { throw CoreError.unsupported("non-finite jog target") }
             let lims = lock.withLock { limits }
+            let cur = lock.withLock {
+                switch axis {
+                case .x: return status.mpos.x
+                case .y: return status.mpos.y
+                case .z: return status.mpos.z
+                }
+            }
             let clamped: Double
             switch axis {
             case .x: clamped = min(max(target, lims.min.x), lims.max.x)
             case .y: clamped = min(max(target, lims.min.y), lims.max.y)
             case .z: clamped = min(max(target, lims.min.z), lims.max.z)
+            }
+            // Round 7 P1-1: a zero-distance jog (tapping X+ at a soft limit)
+            // moves nothing, so `flags.idle` never transitions and the
+            // two-edge release would wedge .jogging FOREVER. Release the
+            // claim immediately instead of sending a no-op move.
+            if abs(clamped - cur) < 1e-4 {
+                releaseOperation()
+                log("jog \(axis) is already at target — no move sent", received: false)
+                return
             }
             enqueue([("G21 G90", .gcode)])
             enqueue(templates.jog(axis: axis.rawValue, pos: clamped).map { ($0, LineType.motion) })
@@ -1539,13 +1578,54 @@ public final class MachineController: @unchecked Sendable {
         }
         activeOperation = op
         sawOperationMotion = false
+        armOperationWatchdog(op)
     }
 
-    /// Releases the operation claim (idempotent).
+    /// Arms the bounded release watchdog for a claim (Round 7 P1-1). If the
+    /// normal two-edge release (motion seen → idle seen) never fires — a
+    /// zero-move jog, a step that completes between status reports, a lost
+    /// `stat == .jog` edge — the claim still expires instead of locking out
+    /// home/probe/spindle/job forever. Homing gets a longer bound because a
+    /// G28 seek legitimately takes several seconds.
+    private func armOperationWatchdog(_ op: ActiveOperation) {
+        let timeout: TimeInterval
+        switch op {
+        case .jogging: timeout = 5
+        case .homing: timeout = 90
+        case .probing: timeout = 30
+        case .none: return
+        }
+        let started = Date()
+        let wd = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let claim: ActiveOperation = self.lock.withLock {
+                guard self.activeOperation == op,
+                      started.timeIntervalSince1970 == self.opWatchdogStarted.timeIntervalSince1970
+                else { return .none }      // already released or superseded
+                self.activeOperation = .none
+                self.sawOperationMotion = false
+                return op
+            }
+            if claim != .none {
+                self.log("operation \(op) claim expired after \(Int(timeout))s without a motion edge — released", received: false)
+            }
+        }
+        lock.lock()
+        opWatchdog?.cancel()
+        opWatchdog = wd
+        opWatchdogStarted = started
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: wd)
+    }
+
+    /// Releases the operation claim (idempotent) and disarms the watchdog.
     private func releaseOperation() {
         lock.lock()
         activeOperation = .none
         sawOperationMotion = false
+        opWatchdog?.cancel()
+        opWatchdog = nil
+        opWatchdogStarted = .distantPast
         lock.unlock()
     }
 
@@ -1610,6 +1690,10 @@ public final class MachineController: @unchecked Sendable {
         lock.lock()
         jogResumeWork = work
         lock.unlock()
+        // Round 7 P1-1: ending a jog cycle releases the claim explicitly —
+        // a feedhold on a machine that was already idle produces no
+        // motion→idle edge, and the claim must not rely on the watchdog.
+        releaseOperation()
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 

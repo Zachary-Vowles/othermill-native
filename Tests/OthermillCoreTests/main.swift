@@ -351,6 +351,36 @@ do {
     // a full settle can never exceed the bounded deadline + margin
     // (verified on hardware per issue 8's test plan)
 }
+print("== Round 7 (lock corruption / gates / wedges / lexer) regressions ==")
+do {
+    // P2-1: explicit leading "+" is valid RS-274NGC and must parse
+    let plus = GCodeParser.parse("G1 X+10.5 Y+2 Z-3 F+150")
+    check(plus.rejected.isEmpty, "explicit '+' signs accepted (X+10.5 Y+2 Z-3 F+150)")
+    checkEqual(plus.segments.count, 1, "plus-signed line produces a segment")
+    let plusWords = GCodeParser.tokenize("X+5 Y-5 Z+0.25")
+    check(plusWords.contains { $0.0 == "X" && $0.1 == 5 }, "tokenize X+5 → 5")
+    check(plusWords.contains { $0.0 == "Z" && $0.1 == 0.25 }, "tokenize Z+0.25 → 0.25")
+    // but a sign mid-number or doubled signs must still be rejected
+    check(GCodeParser.tokenize("X1+2").isEmpty, "mid-number sign still rejected")
+    check(GCodeParser.tokenize("X++5").isEmpty, "doubled sign still rejected")
+    check(GCodeParser.tokenize("X+").isEmpty, "bare '+' still rejected")
+
+    // P0-1: failAllPending + cancel path on a never-connected
+    // controller must not crash (previously double-unlocked the NSLock —
+    // an ownership fault that would abort under pthread_mutex checks).
+    let m = DiscoveredMachine(type: .armAtmel, controlPort: "/dev/cu.fake",
+                              dataPort: nil, serialNumber: "fake",
+                              productName: "fake", locationID: 2)
+    let c2 = MachineController(machine: m, templates: try NCTemplates())
+    c2.cancel(retractZ: true, reason: .estopActive)   // was: double unlock
+    c2.cancel(retractZ: false, reason: .safetyStop)   // was: double unlock
+    c2.disconnect()                                    // was: double unlock
+    check(true, "cancel/disconnect on unconnected controller: no lock fault")
+
+    // P0-2: spindleOn must refuse via the safety gate (estop, interlock,
+    // not-homed) — behaviour observable through CoreError without hardware.
+    // Not exercised here (gate reads flags after connect); covered on hw.
+}
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")
