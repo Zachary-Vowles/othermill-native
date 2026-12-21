@@ -162,17 +162,54 @@ public enum GCodeParser {
                 continue
             }
 
+            // Round 8 P1-1: RS-274 ambiguity guards — the wire line must
+            // never depend on "last word wins" quirks. Reject duplicate
+            // parameter letters (X10 X200) and conflicting same-line modal
+            // codes (G20+G21, G90+G91, two motion modes); the real machine
+            // resolves these by line order or errors, so a file relying on
+            // them is either malformed or hostile.
+            var seenParams = Set<Character>()
+            for w in canonical where w.letter != "G" && w.letter != "M" {
+                if !seenParams.insert(w.letter).inserted {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "duplicate \(w.letter) word on one line"))
+                    continue
+                }
+            }
+            if !p.rejected.isEmpty, p.rejected.last?.index == idx { continue }
+            let gCodes = canonical.filter { $0.letter == "G" }.compactMap { Int(exactly: $0.value) }
+            let motionCodes = Set(gCodes.filter { [0, 1, 2, 3].contains($0) })
+            if motionCodes.count > 1 {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "multiple motion G-codes on one line"))
+                continue
+            }
+            if gCodes.contains(20) && gCodes.contains(21) {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "conflicting unit codes on one line (G20 + G21)"))
+                continue
+            }
+            if gCodes.contains(90) && gCodes.contains(91) {
+                p.rejected.append((idx, String(t.prefix(120)),
+                                   "conflicting distance-mode codes on one line (G90 + G91)"))
+                continue
+            }
+
             if words.contains(where: { $0.0 == "G" && $0.1 == 90 }) { absolute = true }
             if words.contains(where: { $0.0 == "G" && $0.1 == 91 }) {
-                absolute = false
                 // incremental mode before any absolute positioning move: the
                 // real start point is wherever the tool currently is, so the
                 // preview and soft-limit pre-flight would be wrong (issue 13)
                 if !sawAbsoluteMove {
                     p.rejected.append((idx, String(t.prefix(120)),
                                        "G91 before the first absolute move — start position is unknown"))
+                    // Round 8 P1-1: the modal state is NOT mutated on a
+                    // rejected line — the old order set absolute = false
+                    // BEFORE the rejection, poisoning every following line
+                    // (parser incremental, machine still absolute).
                     continue
                 }
+                absolute = false
             }
             if words.contains(where: { $0.0 == "G" && $0.1 == 20 }) { mm = false }
             if words.contains(where: { $0.0 == "G" && $0.1 == 21 }) { mm = true }
@@ -219,6 +256,17 @@ public enum GCodeParser {
                                        "degenerate arc (G2/G3 without a usable I/J radius)"))
                     continue
                 }
+                // Round 8 P1-1: the endpoint must sit on the SAME circle —
+                // an off-circle endpoint means the real controller feeds a
+                // spiral (g2core spirals toward the far radius); our chord
+                // approximation hid the excursion from the soft-limit
+                // pre-flight. 0.05 mm covers CAM rounding noise only.
+                let rEnd = simd_length(SIMD2<Double>(target.x - center.x, target.y - center.y))
+                if abs(rEnd - r) > 0.05 {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       String(format: "arc endpoint radius %.2f mm off-circle (start radius %.2f mm) — spiral refused", rEnd, r)))
+                    continue
+                }
                 if r > 0.01 {
                     let start = SIMD2<Double>(pos.x, pos.y)
                     let end = SIMD2<Double>(target.x, target.y)
@@ -240,6 +288,12 @@ public enum GCodeParser {
                                                           rapid: false, line: idx))
                         prev = pt
                     }
+                    // Round 8 P1-1: close the arc AT the endpoint so bounds
+                    // always include the target (the interpolated points end
+                    // at radius r; within the 0.05 mm tolerance the final
+                    // chord is where the tool actually lands).
+                    p.segments.append(ToolpathSegment(from: prev, to: target,
+                                                      rapid: false, line: idx))
                     pos = target
                     got = false
                 }

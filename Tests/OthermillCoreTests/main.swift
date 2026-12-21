@@ -175,16 +175,21 @@ do {
 
 print("== Modal + arc parsing ==")
 do {
+    // Round 8 P1-1: the arc endpoint must sit on the SAME circle as the
+    // start (the old test used X20 with r_start 10 / r_end 14.14 — a spiral
+    // whose preview never even reached the nominal endpoint). The endpoint
+    // here is exactly on the r=10 circle around (10,20) at −45°.
     let src = """
     G0 X0 Y0
     X10 Y0
     Y10
-    G3 X20 Y10 I0 J10
+    G3 X17.071 Y12.929 I0 J10
     """
     let p = GCodeParser.parse(src)
     check(p.segments.count > 10, "modal moves + arc chords parsed (\(p.segments.count) segments)")
     check(abs(p.bounds.max.x - 17.071) < 0.05, "arc bounds reach X≈17.07 (got \(p.bounds.max.x))")
     check(abs(p.bounds.min.x - 0) < 0.01, "bounds start at 0")
+    check(p.rejected.isEmpty, "consistent on-circle arc fully accepted")
 }
 
 print("== Trap-safe number handling ==")
@@ -380,6 +385,87 @@ do {
     // P0-2: spindleOn must refuse via the safety gate (estop, interlock,
     // not-homed) — behaviour observable through CoreError without hardware.
     // Not exercised here (gate reads flags after connect); covered on hw.
+}
+print("== Round 8 (home deadlock / modal poisoning / arcs / jog races) regressions ==")
+do {
+    // ---- P1-1a: G91 before the first absolute move must not poison modal state
+    let poison = GCodeParser.parse("G91\nG1 X10\nG1 X20\n")
+    checkEqual(poison.rejected.count, 1, "G91-before-absolute line is rejected")
+    check(poison.rejected.first?.reason.contains("G91") == true, "rejection reason names G91")
+    // absolute stays TRUE for the following lines: X10 → 0..10, X20 → 10..20
+    // (the old bug: absolute=false poisoned the parser → maxX 30)
+    check(abs(poison.bounds.max.x - 20) < 1e-6, "modal state survives G91 rejection (maxX == 20, not 30)")
+    // and a LEGAL G91 (after an absolute move) still switches modes
+    let legal91 = GCodeParser.parse("G0 X5\nG91\nG1 X5\n")
+    check(legal91.rejected.isEmpty, "G91 after an absolute move is accepted")
+    check(abs(legal91.bounds.max.x - 10) < 1e-6, "legal G91 is incremental (maxX == 10)")
+
+    // ---- P1-1b: off-circle arc endpoints are refused (spiral guard)
+    let goodArc = GCodeParser.parse("G2 X10 Y0 I5 J0")     // r_start == r_end == 5
+    check(goodArc.rejected.isEmpty, "on-circle arc accepted")
+    let spiral = GCodeParser.parse("G2 X150 Y0 I5 J0")     // r_end 145 vs r_start 5
+    check(!spiral.rejected.isEmpty, "off-circle arc endpoint rejected (spiral refused)")
+    check(spiral.rejected.first?.reason.contains("off-circle") == true, "spiral rejection reason names radius mismatch")
+    // tolerance: CAM rounding noise within 0.05 mm still passes
+    let nearArc = GCodeParser.parse("G2 X10.04 Y0 I5 J0")
+    check(nearArc.rejected.isEmpty, "arc within 0.05 mm tolerance accepted")
+
+    // ---- P1-1c: duplicate words and conflicting modal codes are rejected
+    check(!GCodeParser.parse("G1 X10 X200").rejected.isEmpty, "duplicate X word rejected")
+    check(!GCodeParser.parse("G1 Y1 Y9 X2").rejected.isEmpty, "duplicate Y word rejected")
+    check(!GCodeParser.parse("G21 G20 G0 X10").rejected.isEmpty, "G20+G21 conflict rejected")
+    check(!GCodeParser.parse("G90 G91 G1 X5").rejected.isEmpty, "G90+G91 conflict rejected")
+    check(!GCodeParser.parse("G0 G1 X5").rejected.isEmpty, "two motion codes on one line rejected")
+    // but a normal multi-modal preamble still streams
+    check(GCodeParser.parse("G17 G21 G40 G49 G80 G90\nG0 X1 Y1").rejected.isEmpty,
+          "multi-modal preamble still accepted")
+
+    // ---- P1-1d is AppModel-side (limitsValid pre-flight) — see programSafetyIssues.
+
+    // ---- P2-4: default limits match the physical envelope (140 × 114 × 35)
+    let dlims = MachineLimits()
+    check(abs(dlims.max.x - 70) < 1e-9 && abs(dlims.min.x + 70) < 1e-9, "default X travel 140 mm")
+    check(abs(dlims.max.y - 57) < 1e-9 && abs(dlims.min.y + 57) < 1e-9, "default Y travel 114 mm")
+    check(abs(dlims.max.z) < 1e-9 && abs(dlims.min.z + 35) < 1e-9, "default Z travel 35 mm (Z0 at top)")
+
+    // ---- P0-2: an e-stop reason IS a safety stop; operator stop is not.
+    // Observable via CoreError.operatorStop existing + cancel() lock sanity.
+    let opStop = CoreError.operatorStop
+    check(String(describing: opStop).contains("operator"), "CoreError.operatorStop exists")
+    let m8 = DiscoveredMachine(type: .armAtmel, controlPort: "/dev/cu.fake",
+                               dataPort: nil, serialNumber: "fake",
+                               productName: "fake", locationID: 3)
+    let c8 = MachineController(machine: m8, templates: try NCTemplates())
+    c8.cancel(retractZ: true, reason: .operatorStop)   // synchronous `!` path (was deferred 50 ms)
+    c8.cancel(retractZ: false, reason: .estopActive)   // now a safety stop — no lock fault
+    c8.stopJogNow()                                     // epoch-guarded resume work
+    check(true, "cancel/operatorStop/stopJogNow on unconnected controller: no lock fault")
+
+    // ---- P0-1: home() must be exempt from the homed gate. On an
+    // unconnected controller the gate order yields machineNotConnected —
+    // crucially NOT notHomed (the old code threw notHomed for any unhomed
+    // machine, deadlocking homing forever).
+    do {
+        _ = try c8.home()
+        check(false, "home() on unconnected controller should throw")
+    } catch let e as CoreError {
+        if case .machineNotConnected = e {
+            check(true, "home() on unconnected controller throws machineNotConnected — never notHomed")
+        } else {
+            check(false, "unexpected home() error: \(e)")
+        }
+    } catch {
+        check(false, "unexpected home() error type")
+    }
+
+    // ---- P1-4: probes must never be a milling tool
+    if let lib = try? ToolLibrary() {
+        for t in lib.tools where t.group == "Probe" {
+            check(!t.isMillable, "probe tool '\(t.name)' is not millable")
+        }
+        check(lib.tools.contains { $0.name.contains("Probe") }, "library still contains the probe (only the picker filters it)")
+        check(lib.tools.contains { $0.isMillable }, "at least one millable tool remains")
+    }
 }
 print("")
 if failures == 0 {

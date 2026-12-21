@@ -40,8 +40,26 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc + Hardened Runtime: fine for this self-contained build (no third-
-# party plugins). Add a Developer ID identity + entitlements if distributing
-# with external frameworks (round-4 P2-3).
-codesign --force --sign - --options runtime "$APP"
+# Ad-hoc + Hardened Runtime: fine for local development (no third-party
+# plugins). Round 8 P2-5: for RELEASE builds set SIGN_IDENTITY to a
+# "Developer ID Application: …" identity (and optionally NOTARY_PROFILE for
+# notarytool) to avoid Gatekeeper overrides and TCC resets:
+#   make-app.sh                    → ad-hoc (development)
+#   SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" make-app.sh
+#   SIGN_IDENTITY=… NOTARY_PROFILE="profile" make-app.sh   # + notarize & staple
+if [ -n "${SIGN_IDENTITY:-}" ] && [ "${SIGN_IDENTITY}" != "-" ]; then
+    codesign --force --options runtime --timestamp \
+        --sign "${SIGN_IDENTITY}" "$APP"
+    echo "Signed $APP with '${SIGN_IDENTITY}'"
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        ZIP="${APP%.app}.zip"
+        ditto -c -k --keepParent "$APP" "$ZIP"
+        xcrun notarytool submit "$ZIP" --keychain-profile "${NOTARY_PROFILE}" --wait
+        xcrun stapler staple "$APP"
+        rm -f "$ZIP"
+        echo "Notarized + stapled $APP"
+    fi
+else
+    codesign --force --sign - --options runtime "$APP"
+fi
 echo "Built $APP (drag to /Applications or run: open $APP)"

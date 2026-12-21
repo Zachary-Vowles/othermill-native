@@ -10,6 +10,11 @@ public enum CoreError: Error, CustomStringConvertible {
     case notHomed
     case unsupported(String)
     case serial(String)
+    /// Operator-initiated stop (UI "Cancel & Retract") — NOT a safety trip:
+    /// retract + resume-after-flush allowed, homing preserved. (Round 8
+    /// P0-2 made `.estopActive` a safety stop; the operator abort needs a
+    /// distinct, explicitly non-safety reason.)
+    case operatorStop
 
     public var description: String {
         switch self {
@@ -22,6 +27,7 @@ public enum CoreError: Error, CustomStringConvertible {
         case .notHomed: return "machine not homed"
         case .unsupported(let s): return "unsupported: \(s)"
         case .serial(let s): return "serial error: \(s)"
+        case .operatorStop: return "operator stop (cancel & retract)"
         }
     }
 }
@@ -66,8 +72,13 @@ public struct MachinePosition: Sendable, Equatable {
 
 /// Soft limits read from the axis config objects.
 public struct MachineLimits: Sendable {
-    public var min = MachinePosition(x: -110, y: -75, z: -55)
-    public var max = MachinePosition(x: 110, y: 75, z: 35)
+    /// Round 8 P2-4: the defaults must not promise more travel than the
+    /// physical Othermill envelope (140 × 114 × 35 mm) — the preview and
+    /// pre-flight use them until the machine's real tn/tm limits load
+    /// (motion is refused until limitsValid, but bounds checks are not).
+    /// X −70…70, Y −57…57, Z −35…0 (Z0 at the top switch after homing).
+    public var min = MachinePosition(x: -70, y: -57, z: -35)
+    public var max = MachinePosition(x: 70, y: 57, z: 0)
     public init() {}
 }
 

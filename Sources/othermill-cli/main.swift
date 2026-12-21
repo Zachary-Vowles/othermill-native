@@ -286,9 +286,11 @@ case "send":
     if line.contains("{") || line.contains("}") {
         print("send is for single G-code lines — JSON control is blocked"); exit(1)
     }
+    let sendSleep = beginSleepAssertion()
     // Same untrusted-file allowlist the app uses (issue 14): reject WCS,
     // G28.3/G92, protocol chars, oversize lines, and RPMs above the machine
     // limit. --unsafe is an explicit developer override.
+    var parsedBounds: (min: SIMD3<Double>, max: SIMD3<Double>)? = nil
     if !flag("--unsafe") {
         let parsed = GCodeParser.parse(line)
         if !parsed.rejected.isEmpty {
@@ -302,26 +304,35 @@ case "send":
         guard !parsed.streamableLines.isEmpty else {
             print("refused: nothing streamable"); exit(1)
         }
-        // travel-limit bounds check (issue 20): bounds are relative to the
-        // current work origin, assumed zero for a raw single-line send
-        if c.limitsValid {
+        // stream the canonical re-serialized line, never the raw input
+        line = parsed.streamableLines.joined(separator: "\n")
+        parsedBounds = parsed.bounds
+    }
+    DispatchQueue.global().async {
+        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
+        installSignalHalt(c)
+        // Travel-limit bounds check (issue 20, Round 8 P2-3): runs AFTER
+        // connectAndWaitInit — limitsValid is always false pre-connect, so
+        // the old pre-connect check was dead code and never ran.
+        if let b = parsedBounds {
+            guard c.limitsValid else {
+                print("refused: machine travel limits not loaded — cannot bounds-check. Pass --unsafe to override")
+                Thread.sleep(forTimeInterval: 1.0)
+                c.disconnect(); endSleepAssertion(sendSleep); semaphore.signal()
+                return
+            }
             let lims = c.limits
-            let (bmin, bmax) = (parsed.bounds.min, parsed.bounds.max)
+            let (bmin, bmax) = (b.min, b.max)
             if bmax.x > lims.max.x || bmin.x < lims.min.x ||
                bmax.y > lims.max.y || bmin.y < lims.min.y ||
                bmax.z > lims.max.z || bmin.z < lims.min.z {
                 print(String(format: "refused: toolpath bounds exceed machine travel (X %.1f…%.1f, Y %.1f…%.1f, Z %.1f…%.1f) — pass --unsafe to override",
                              bmin.x, bmax.x, bmin.y, bmax.y, bmin.z, bmax.z))
-                exit(1)
+                Thread.sleep(forTimeInterval: 1.0)
+                c.disconnect(); endSleepAssertion(sendSleep); semaphore.signal()
+                return
             }
         }
-        // stream the canonical re-serialized line, never the raw input
-        line = parsed.streamableLines.joined(separator: "\n")
-    }
-    let sendSleep = beginSleepAssertion()
-    DispatchQueue.global().async {
-        guard connectAndWaitInit(c) else { print("init failed"); semaphore.signal(); return }
-        installSignalHalt(c)
         c.runProgram([line]) { result in
             print("send result: \(result)")
             Thread.sleep(forTimeInterval: 1.0)

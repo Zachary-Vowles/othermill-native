@@ -95,6 +95,17 @@ struct ContentView: View {
                     ok: model.connected && !model.flags.estop && !model.flags.alarmed,
                     warn: model.flags.estop || model.flags.alarmed
                 )
+                // Round 8 P0-4: V1 (AVR) machines carry no cover/E-stop
+                // telemetry — motion stays locked until the operator
+                // explicitly accepts running without that safety net.
+                if model.connected && !model.coverTelemetryAvailable && !model.v1SafetyAcknowledged {
+                    Button("No cover/E-stop telemetry — acknowledge to enable motion") {
+                        model.v1SafetyAcknowledged = true
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
                 if model.firmwareVersion > 0 {
                     Text(String(format: "fw %.2f", model.firmwareVersion))
                         .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -479,7 +490,11 @@ struct ContentView: View {
 
                 if let tools = model.library?.tools {
                     Picker("Tool", selection: $model.selectedToolIndex) {
-                        ForEach(Array(tools.enumerated()), id: \.offset) { i, t in
+                        // Round 8 P1-4: touch probes (0 flutes) are measuring
+                        // tools — offering them as cutters spins a probe at
+                        // 12k RPM into FR-1. Only millable tools are listed;
+                        // tags keep the library indices so params stay valid.
+                        ForEach(Array(tools.enumerated().filter { $1.isMillable }), id: \.offset) { i, t in
                             Text(t.name).tag(i)
                         }
                     }

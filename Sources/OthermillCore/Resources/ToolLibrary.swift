@@ -29,6 +29,10 @@ public struct ToolDef: Sendable, Codable {
     public var params: [MillingParams]?
 
     public var flutesInt: Int { Int(flutes) ?? 2 }
+    /// Round 8 P1-4: touch probes (group "Probe", 0 flutes) are measuring
+    /// tools — they must never appear in a milling-tool picker or feed
+    /// pcb2gcode cutting parameters.
+    public var isMillable: Bool { group != "Probe" && flutesInt > 0 }
     public func params(forMill version: String) -> MillingParams? {
         params?.first { $0.millVersion == version }
     }

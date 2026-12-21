@@ -74,6 +74,24 @@ final class AppModel: ObservableObject {
         }
         library = try? ToolLibrary()
         refreshMachines()
+        installSleepObserver()
+    }
+
+    /// Round 8 P2-2: the idle-sleep assertion does NOT stop FORCED sleep
+    /// (lid close, critical battery, manual Sleep) — USB I/O is suspended
+    /// mid-cut and the halt sequence never leaves the host. On willSleep,
+    /// halt axes + spindle immediately while the link is still alive.
+    private func installSleepObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let active = self.connected &&
+                    (self.streaming || self.spindleRunning || self.probing || !self.flags.idle)
+                if active { self.emergencyStop() }
+            }
+        }
     }
 
     func refreshMachines() {
@@ -116,6 +134,7 @@ final class AppModel: ObservableObject {
                 self?.connected = false
                 self?.spindleRunning = false
                 self?.streaming = false
+                self?.v1SafetyAcknowledged = false   // Round 8 P0-4: re-acknowledge per session
                 self?.updateSleepLock()   // release the assertion (review P2-3)
                 self?.appendLog("-- disconnected: \(reason) --", received: false)
             }
@@ -172,8 +191,16 @@ final class AppModel: ObservableObject {
 
     var motionAllowed: Bool {
         connected && flags.homed && !flags.interlock && !flags.estop &&
-        !flags.escRebooting && !flags.initializing && flags.idle
+        !flags.escRebooting && !flags.initializing && flags.idle &&
+        // Round 8 P0-4: a V1 (AVR) machine reports no cover/E-stop telemetry
+        // at all — motion stays locked until the operator explicitly
+        // acknowledges running without that safety net.
+        (coverTelemetryAvailable || v1SafetyAcknowledged)
     }
+
+    /// Round 8 P0-4: explicit operator acknowledgment for V1 (AVR) machines
+    /// whose profiles carry no ilck/safe/estp telemetry. Reset on disconnect.
+    @Published var v1SafetyAcknowledged = false
 
     var motionLockReason: String? {
         if let startupError { return startupError }
@@ -268,7 +295,11 @@ final class AppModel: ObservableObject {
     func stopJog() {
         guard continuousJogActive else { return }
         continuousJogActive = false
-        controller?.stopJogNow()
+        updateSleepLock()
+        // Round 8 P1-3: stopJogNow writes (`!`, `%`) can block up to 2 s
+        // inside a stalled CDC ioQueue.sync — never on @MainActor.
+        let c = controller
+        Task.detached(priority: .userInitiated) { c?.stopJogNow() }
     }
 
     // MARK: Spindle, Homing & Probing
@@ -386,6 +417,12 @@ final class AppModel: ObservableObject {
         if p.maxRequestedRPM > maxRPM {
             issues.append("file requests S\(p.maxRequestedRPM) — above this machine's \(maxRPM) RPM limit")
         }
+        // Round 8 P1-1: the travel check below is only meaningful against
+        // REAL machine limits — with defaults loaded (220 mm wide by the old
+        // default!) a bounds pass proves nothing. Block until tn/tm arrived.
+        if controller?.limitsValid != true {
+            issues.append("machine travel limits not loaded yet — refusing to stream")
+        }
         // soft-limit pre-flight: toolpath bounds + work origin must fit travel
         let w = workOrigin
         let bmin = SIMD3(p.bounds.min.x + w.x, p.bounds.min.y + w.y, p.bounds.min.z + w.z)
@@ -458,15 +495,28 @@ final class AppModel: ObservableObject {
         spindleRunning = false   // profiles without spc/sps must not latch (issue 21)
         updateSleepLock()
         Task.detached(priority: .userInitiated) {
-            c?.cancel(retractZ: true, reason: .estopActive)
+            // Round 8 P0-2: an operator abort is NOT an e-stop — .operatorStop
+            // keeps retract + resume-after-flush + homing intact, while
+            // .estopActive now means a real safety stop.
+            c?.cancel(retractZ: true, reason: .operatorStop)
         }
     }
 
     // MARK: pcb2gcode (Stage B.3)
 
     func runPCB2Gcode(gerberFront: String?, gerberBack: String?, excellon: String?, outDir: String) {
-        guard FileManager.default.isExecutableFile(atPath: pcb2gcodePath) else {
-            pcbMessage = "pcb2gcode not found at \(pcb2gcodePath) (brew install pcb2gcode)"
+        // Round 8 P1-4: the executable path comes from a user-editable
+        // TextField and is handed to Process() — restrict it to the standard
+        // Homebrew install locations so an arbitrary binary (or a path that
+        // smuggles arguments) can never be launched.
+        let allowedBins = ["/opt/homebrew/bin", "/usr/local/bin",
+                           "/opt/homebrew/sbin", "/usr/local/sbin"]
+        let resolvedPath = URL(fileURLWithPath: (pcb2gcodePath as NSString)
+            .standardizingPath).standardizedFileURL.path
+        guard allowedBins.contains((resolvedPath as NSString).deletingLastPathComponent),
+              (resolvedPath as NSString).lastPathComponent == "pcb2gcode",
+              FileManager.default.isExecutableFile(atPath: resolvedPath) else {
+            pcbMessage = "pcb2gcode must be a Homebrew-installed executable (/opt/homebrew/bin or /usr/local/bin) — found \(pcb2gcodePath)"
             return
         }
         // argument-injection guard: paths must never start with "-" (review P0-SEC-2)
@@ -534,7 +584,7 @@ final class AppModel: ObservableObject {
 
         pcbRunning = true
         pcbMessage = "Generating toolpaths…"
-        let pcbPath = pcb2gcodePath
+        let pcbPath = resolvedPath
         let capturedArgs = args
         let runStart = Date()
         Task.detached { [weak self] in
@@ -573,25 +623,35 @@ final class AppModel: ObservableObject {
                     self.pcbRunning = false
                     self.pcbMessage = ok ? "Generated G-code (loaded below)" : "pcb2gcode error:\n" + String(out.suffix(500))
                     if ok {
-                        // load only .ngc files produced by THIS run (mtime after start)
+                        // Round 8 P1-4: pcb2gcode emits SEPARATE .ngc files per
+                        // input (front.ngc + drill.ngc) — the old code silently
+                        // kept only the newest and the operator milled half the
+                        // job. Surface every file produced by this run; load
+                        // the newest as the active program.
                         let fm = FileManager.default
-                        if let files = try? fm.contentsOfDirectory(atPath: safeOutDir) {
-                            let ngc = files.filter { $0.hasSuffix(".ngc") }
-                                .compactMap { name -> (Date, String)? in
-                                    let p = safeOutDir + "/" + name
-                                    guard (try? fm.attributesOfItem(atPath: p)[.type] as? FileAttributeType) == .typeRegular else { return nil }
-                                    guard let attr = try? fm.attributesOfItem(atPath: p),
-                                          let d = attr[.modificationDate] as? Date,
-                                          d >= runStart else { return nil }
-                                    return (d, p)
-                                }
-                                .max { $0.0 < $1.0 }
-                            if let newest = ngc?.1,
+                        let produced = (try? fm.contentsOfDirectory(atPath: safeOutDir))?
+                            .filter { $0.hasSuffix(".ngc") }
+                            .compactMap { name -> (Date, String)? in
+                                let p = safeOutDir + "/" + name
+                                guard (try? fm.attributesOfItem(atPath: p)[.type] as? FileAttributeType) == .typeRegular else { return nil }
+                                guard let attr = try? fm.attributesOfItem(atPath: p),
+                                      let d = attr[.modificationDate] as? Date,
+                                      d >= runStart else { return nil }
+                                return (d, p)
+                            }
+                            .sorted { $0.0 > $1.0 } ?? []
+                        if produced.isEmpty {
+                            self.pcbMessage = "pcb2gcode reported success but produced no .ngc files in \(safeOutDir)"
+                        } else {
+                            let names = produced.map { ($0.1 as NSString).lastPathComponent }.joined(separator: ", ")
+                            if let newest = produced.first?.1,
                                (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: newest, encoding: .utf8) {
                                 self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
-                                // output files persist in the user's dir (issue 20)
                             }
+                            self.pcbMessage = produced.count > 1
+                                ? "Generated \(produced.count) G-code files: \(names)\nLoaded the newest — ALL are kept in \(safeOutDir)"
+                                : "Generated G-code (loaded below; kept in \(safeOutDir))"
                         }
                     }
                 }
@@ -626,8 +686,19 @@ final class AppModel: ObservableObject {
     ///  - flat end mills / engraving bits: the diameter at the bottom point
     ///  - ball mills (bottom point diameter 0): the largest diameter of the
     ///    rounded cutting end (tip-flagged points)
+    // MARK: Round 8 P1-4 — non-cutting tool guard
+    /// The tool whose cutting parameters feed pcb2gcode / spindle defaults.
+    /// A probe (0 flutes) selected in the picker never becomes the cutting
+    /// tool — parameters fall back to the first millable tool instead, and
+    /// the picker simply doesn't offer probes.
+    var effectiveToolIndex: Int {
+        guard let tools = library?.tools else { return selectedToolIndex }
+        if tools[safe: selectedToolIndex]?.isMillable == true { return selectedToolIndex }
+        return tools.firstIndex(where: { $0.isMillable }) ?? selectedToolIndex
+    }
+
     var currentMillDiameter: Double {
-        if let profile = library?.tools[safe: selectedToolIndex]?.profile,
+        if let profile = library?.tools[safe: effectiveToolIndex]?.profile,
            let last = profile.last, let lastD = last.first {
             if lastD > 0 { return lastD }
             let tipDias = profile
@@ -640,11 +711,11 @@ final class AppModel: ObservableObject {
     }
 
     var currentXYFeed: Double {
-        library?.tools[safe: selectedToolIndex]?.params(forMill: currentMillVersion)?.xy_feed_rate ?? 350
+        library?.tools[safe: effectiveToolIndex]?.params(forMill: currentMillVersion)?.xy_feed_rate ?? 350
     }
 
     var currentSpindleSpeed: Double {
-        let raw = library?.tools[safe: selectedToolIndex]?
+        let raw = library?.tools[safe: effectiveToolIndex]?
             .params(forMill: currentMillVersion)?.spindle_speed ?? 12000
         return min(raw, Double(maxRPM))   // V1 tools without V1 params must not overspeed (P1-6)
     }

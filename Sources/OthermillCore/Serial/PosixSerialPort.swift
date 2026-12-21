@@ -25,6 +25,11 @@ public final class PosixSerialPort: @unchecked Sendable {
     public var onError: ((String) -> Void)?
     public var onDisconnected: ((String) -> Void)?
     private let stateLock = NSLock()
+    /// Round 8 P2-1: registered by openOnce before cancelling a stale read
+    /// source; the source's cancel handler signals it AFTER the old fd is
+    /// closed on the io queue — openOnce waits on it so the reopen can never
+    /// race the close (EBUSY on TIOCEXCL).
+    private var closeWaiter: DispatchSemaphore?
 
     public init(path: String) { self.path = path }
 
@@ -55,9 +60,20 @@ public final class PosixSerialPort: @unchecked Sendable {
             readSource = nil
             fd = -1
             closed = true
+            let sem = DispatchSemaphore(value: 0)
+            closeWaiter = sem
             stateLock.unlock()
             stale?.cancel()
-            ioQueue.sync { }   // let any in-flight I/O drain before re-open
+            // Round 8 P2-1: WAIT (bounded) for the cancel handler to run —
+            // ioQueue.sync {} only drained in-flight I/O; Darwin.open +
+            // TIOCEXCL below could still execute while the stale descriptor
+            // was exclusively locked, failing the reopen with EBUSY.
+            if sem.wait(timeout: .now() + 2.0) == .timedOut {
+                onError?("stale serial fd close timed out — reopening anyway")
+            }
+            stateLock.lock()
+            closeWaiter = nil
+            stateLock.unlock()
         }
 
         let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)
@@ -115,9 +131,18 @@ public final class PosixSerialPort: @unchecked Sendable {
             self?.pump()
         }
         // close ONLY on the io queue so no in-flight write/drain can touch a
-        // closed (or OS-recycled) descriptor (review P0-7.1)
-        src.setCancelHandler { [f, ioQueue] in
-            ioQueue.async { Darwin.close(f) }
+        // closed (or OS-recycled) descriptor (review P0-7.1). The handler
+        // also releases any openOnce() close-waiter registered for THIS
+        // source (Round 8 P2-1).
+        src.setCancelHandler { [f, ioQueue, weak self] in
+            ioQueue.async {
+                Darwin.close(f)
+                self?.stateLock.lock()
+                let waiter = self?.closeWaiter
+                self?.closeWaiter = nil
+                self?.stateLock.unlock()
+                waiter?.signal()
+            }
         }
         src.resume()
         stateLock.lock()
