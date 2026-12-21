@@ -64,7 +64,12 @@ public struct ToolLibrary {
     public let laminates: [LaminateDef]
 
     public init(bundle: Bundle? = nil) throws {
-        let b = bundle ?? Bundle.module
+        // Round 9 P2-3: in a signed .app the SwiftPM resource bundle is
+        // copied to Contents/Resources/ — Bundle.module's hardcoded .build/
+        // fallback only works on the build machine. Prefer the app bundle.
+        let b = bundle ?? Bundle.main.resourceURL
+            .map { URL(fileURLWithPath: $0.path).appendingPathComponent("OthermillNative_OthermillCore.bundle") }
+            .flatMap { Bundle(url: $0) } ?? Bundle.module
         guard let toolsURL = b.url(forResource: "default-tools", withExtension: "json", subdirectory: "Settings")
                 ?? b.url(forResource: "default-tools", withExtension: "json"),
               let lamURL = b.url(forResource: "default-laminates", withExtension: "json", subdirectory: "Settings")

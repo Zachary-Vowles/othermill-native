@@ -467,6 +467,34 @@ do {
         check(lib.tools.contains { $0.isMillable }, "at least one millable tool remains")
     }
 }
+print("== Round 9 (round-1 audit: deadlock, arcs, G91 axes, modal reset) regressions ==")
+do {
+    // P0-4: bare full-circle arc (G2 I… J…, no X/Y/Z) must be validated AND
+    // bounded — the old code skipped it entirely and streamed it unbounded.
+    let fullCircle = GCodeParser.parse("G0 X0 Y0\nG2 I1000 J0")
+    check(fullCircle.rejected.isEmpty, "valid full-circle arc accepted")
+    check(fullCircle.streamableLines.contains { $0.hasPrefix("G2") }, "full-circle arc reaches the wire (validated)")
+    check(abs(fullCircle.bounds.max.x - 2000) < 1e-6, "full-circle arc is BOUNDED (max.x == 2000)")
+    check(abs(fullCircle.bounds.min.x - 0) < 1e-6, "full-circle arc is BOUNDED (min.x == 0)")
+    check(abs(fullCircle.bounds.max.y - 1000) < 1e-6 && abs(fullCircle.bounds.min.y + 1000) < 1e-6, "full-circle arc is BOUNDED (y ±1000)")
+    // degenerate IJ-only arc still rejected and NOT streamed
+    let degen = GCodeParser.parse("G0 X0 Y0\nG2 I0 J0")
+    check(!degen.rejected.isEmpty, "degenerate IJ-only arc rejected")
+    check(!degen.streamableLines.contains { $0.hasPrefix("G2") }, "rejected arc line never reaches the wire")
+
+    // P1-3: incremental moves on never-positioned axes are refused
+    let unknownZ = GCodeParser.parse("G0 X0\nG91\nG0 Z-10")
+    check(!unknownZ.rejected.isEmpty, "G91 move on never-positioned Z rejected")
+    check(unknownZ.rejected.first?.reason.contains("never positioned") == true, "rejection names the unpositioned axis")
+    let positionedAll = GCodeParser.parse("G0 X0 Y0 Z0\nG91\nG0 Z-10")
+    check(positionedAll.rejected.isEmpty, "G91 move on positioned axes accepted")
+    check(abs(positionedAll.bounds.min.z + 10) < 1e-6, "positioned G91 plunge is bounded (min.z == -10)")
+
+    // P2-4: M2/M30 resets parser modal state — trailing inch words are mm again
+    let m30reset = GCodeParser.parse("G20\nM30\nG1 X1")
+    check(m30reset.rejected.isEmpty, "G20 + M30 + G1 accepted")
+    check(abs(m30reset.bounds.max.x - 1) < 1e-6, "post-M30 words parse as mm (max.x == 1, not 25.4)")
+}
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")

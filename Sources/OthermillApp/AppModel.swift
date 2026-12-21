@@ -77,20 +77,22 @@ final class AppModel: ObservableObject {
         installSleepObserver()
     }
 
-    /// Round 8 P2-2: the idle-sleep assertion does NOT stop FORCED sleep
-    /// (lid close, critical battery, manual Sleep) — USB I/O is suspended
-    /// mid-cut and the halt sequence never leaves the host. On willSleep,
-    /// halt axes + spindle immediately while the link is still alive.
+    /// Round 8 P2-2 / Round 9 P1-6: the idle-sleep assertion does NOT stop
+    /// FORCED sleep (lid close, critical battery, manual Sleep) — USB I/O is
+    /// suspended right after the notification returns. The halt must be
+    /// SYNCHRONOUS inside the observer: no @MainActor hop, no detached task,
+    /// no settle — just raw `!` + M5 + flush with bounded writes before the
+    /// notification handler returns.
     private func installSleepObserver() {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                let active = self.connected &&
-                    (self.streaming || self.spindleRunning || self.probing || !self.flags.idle)
-                if active { self.emergencyStop() }
-            }
+            guard let self else { return }
+            let snapshot = (self.connected, self.streaming, self.spindleRunning, self.probing, self.flags.idle)
+            let active = snapshot.0 &&
+                (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4)
+            guard active, let c = self.controller else { return }
+            c.emergencyHaltSync()   // raw bytes on the wire before returning
         }
     }
 
@@ -129,6 +131,12 @@ final class AppModel: ObservableObject {
         c.onStreamProgress = { [weak self] sent, total in
             Task { @MainActor in self?.streamProgress = (sent, total) }
         }
+        // Round 9 P1-7: controller events (firmware warnings, claim expiry,
+        // halt notes) must reach the operator log — nothing bound onEvent
+        // before, so the unrecognized-firmware warning vanished.
+        c.onEvent = { [weak self] message in
+            Task { @MainActor in self?.appendLog(message, received: false) }
+        }
         c.onDisconnected = { [weak self] reason in
             Task { @MainActor in
                 self?.connected = false
@@ -150,6 +158,13 @@ final class AppModel: ObservableObject {
         controller?.disconnect()
         connected = false
         spindleRunning = false
+        // Round 9 P1-4: a manual disconnect must reset the same state the
+        // onDisconnected handler does — otherwise a V1 ack leaks across
+        // reconnects and stale flags keep UI controls mislatched.
+        streaming = false
+        probing = false
+        continuousJogActive = false
+        v1SafetyAcknowledged = false
         updateSleepLock()
         appendLog("-- disconnected --", received: false)
     }
@@ -211,6 +226,11 @@ final class AppModel: ObservableObject {
         if flags.escRebooting { return "Spindle controller (ESC) is initializing — wait a moment." }
         if flags.initializing { return "Initializing machine parameters…" }
         if !flags.homed { return "Machine is not homed — run Home Axes before jogging or cutting." }
+        // Round 9 P2-2: motion can be locked solely by the missing V1
+        // telemetry acknowledgment — the operator must see WHY.
+        if !coverTelemetryAvailable && !v1SafetyAcknowledged {
+            return "This machine reports no cover/E-stop telemetry — acknowledge the warning above to enable motion."
+        }
         return nil
     }
 
@@ -261,6 +281,11 @@ final class AppModel: ObservableObject {
                           flags.homed && !flags.interlock && !flags.estop && !flags.escRebooting)
     }
 
+    /// Round 9 P1-4: ALL jog commands (start + stop) flow through this one
+    /// serial queue — the old mix of @MainActor-synchronous starts and a
+    /// detached stop let a stale stopJogNow() abort a freshly started jog.
+    private let jogQueue = DispatchQueue(label: "othermill.jog", qos: .userInitiated)
+
     func jog(axis: String, direction: Double) {
         guard motionAllowed, let c = controller else { return }
         let cur: Double
@@ -271,8 +296,10 @@ final class AppModel: ObservableObject {
         default:  cur = status.mpos.z; mn = limits.min.z; mx = limits.max.z
         }
         let target = min(max(cur + direction * jogStep, mn), mx)
-        do { try c.jog(axis: axis, toTarget: target) }
-        catch { appendLog("jog blocked: \(error)", received: false) }
+        jogQueue.async { [weak self] in
+            do { try c.jog(axis: axis, toTarget: target) }
+            catch { Task { @MainActor in self?.appendLog("jog blocked: \(error)", received: false) } }
+        }
     }
 
     func jogTowardLimit(axis: String, positive: Bool) {
@@ -283,8 +310,10 @@ final class AppModel: ObservableObject {
         case "y": target = positive ? limits.max.y : limits.min.y
         default:  target = positive ? limits.max.z : limits.min.z
         }
-        do { try c.jog(axis: axis, toTarget: target) }
-        catch { appendLog("jog blocked: \(error)", received: false) }
+        jogQueue.async { [weak self] in
+            do { try c.jog(axis: axis, toTarget: target) }
+            catch { Task { @MainActor in self?.appendLog("jog blocked: \(error)", received: false) } }
+        }
     }
 
     func beginContinuousJog() { continuousJogActive = true }
@@ -296,10 +325,12 @@ final class AppModel: ObservableObject {
         guard continuousJogActive else { return }
         continuousJogActive = false
         updateSleepLock()
-        // Round 8 P1-3: stopJogNow writes (`!`, `%`) can block up to 2 s
-        // inside a stalled CDC ioQueue.sync — never on @MainActor.
+        // Round 9 P1-4: serialized with jog starts on jogQueue (a stale stop
+        // can never overtake a fresh jog), and OFF @MainActor — stopJogNow
+        // writes (`!`, `%`) can block up to 2 s inside a stalled CDC
+        // ioQueue.sync.
         let c = controller
-        Task.detached(priority: .userInitiated) { c?.stopJogNow() }
+        jogQueue.async { c?.stopJogNow() }
     }
 
     // MARK: Spindle, Homing & Probing
@@ -519,14 +550,19 @@ final class AppModel: ObservableObject {
             pcbMessage = "pcb2gcode must be a Homebrew-installed executable (/opt/homebrew/bin or /usr/local/bin) — found \(pcb2gcodePath)"
             return
         }
-        // argument-injection guard: paths must never start with "-" (review P0-SEC-2)
+        // argument-injection guard: paths must never start with "-" (review
+        // P0-SEC-2; Round 9 P1-8: abort the WHOLE run if any provided path
+        // looks like a flag — dropping just that input silently launched a
+        // partial job).
+        for (label, path) in [("front", gerberFront), ("back", gerberBack), ("drill", excellon)] {
+            if let path, !path.isEmpty, path.hasPrefix("-") {
+                pcbMessage = "\(label) path looks like a flag (\(path.prefix(24))…) — run aborted"
+                return
+            }
+        }
         let inputs = [("front", gerberFront), ("back", gerberBack), ("drill", excellon)]
             .compactMap { label, path -> (String, String)? in
                 guard let path, !path.isEmpty else { return nil }
-                guard !path.hasPrefix("-") else {
-                    pcbMessage = "\(label) path looks like a flag (\(path.prefix(24))…) — refused"
-                    return nil
-                }
                 return (label, path)
             }
         guard !inputs.isEmpty else { pcbMessage = "choose at least one Gerber/Excellon file"; return }
@@ -558,10 +594,23 @@ final class AppModel: ObservableObject {
             return
         }
         let safeOutDir = outPath
+        // Round 9 P1-8: each run writes to a fresh timestamped subdirectory
+        // — the old `mtime >= runStart` filter fails on 1-second-granularity
+        // filesystems (HFS+/exFAT) and runs no longer mix outputs.
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        let runDir = safeOutDir + "/" + stamp.string(from: Date()) + "-pcb"
+        do {
+            try outFM.createDirectory(atPath: runDir, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o755])
+        } catch {
+            pcbMessage = "cannot create run directory \(runDir): \(error.localizedDescription)"
+            return
+        }
 
         var args = [
             "--noconfigfile",               // never let a stray millproject hijack settings
-            "--output-dir", safeOutDir,
+            "--output-dir", runDir,
             "--metric", "--metricoutput",   // boolean flags (no path argument!)
             "--nog81", "--nog64",
             "--mill-diameter", String(format: "%.4f", currentMillDiameter),
@@ -578,7 +627,11 @@ final class AppModel: ObservableObject {
             case "back": args += ["--back", path]
             default: args += ["--drill", path, "--drill-feed", "120", "--drill-speed", "8000",
                               "--zdrill", String(format: "%.2f", -(currentDrillDepth + 0.2)),
-                              "--zchange", "2.0"]
+                              "--zchange", "2.0",
+                              // Round 9 P1-8: drill output with M6/T/M0 tool
+                              // changes is rejected wholesale by the
+                              // untrusted-file parser — suppress them.
+                              "--nom6"]
             }
         }
 
@@ -586,7 +639,6 @@ final class AppModel: ObservableObject {
         pcbMessage = "Generating toolpaths…"
         let pcbPath = resolvedPath
         let capturedArgs = args
-        let runStart = Date()
         Task.detached { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pcbPath)
@@ -623,35 +675,27 @@ final class AppModel: ObservableObject {
                     self.pcbRunning = false
                     self.pcbMessage = ok ? "Generated G-code (loaded below)" : "pcb2gcode error:\n" + String(out.suffix(500))
                     if ok {
-                        // Round 8 P1-4: pcb2gcode emits SEPARATE .ngc files per
-                        // input (front.ngc + drill.ngc) — the old code silently
-                        // kept only the newest and the operator milled half the
-                        // job. Surface every file produced by this run; load
+                        // Round 8 P1-4 / Round 9 P1-8: pcb2gcode emits
+                        // SEPARATE .ngc files per input (front.ngc + drill.ngc)
+                        // — surface every file from this run's directory; load
                         // the newest as the active program.
                         let fm = FileManager.default
-                        let produced = (try? fm.contentsOfDirectory(atPath: safeOutDir))?
+                        let produced = ((try? fm.contentsOfDirectory(atPath: runDir)) ?? [])
                             .filter { $0.hasSuffix(".ngc") }
-                            .compactMap { name -> (Date, String)? in
-                                let p = safeOutDir + "/" + name
-                                guard (try? fm.attributesOfItem(atPath: p)[.type] as? FileAttributeType) == .typeRegular else { return nil }
-                                guard let attr = try? fm.attributesOfItem(atPath: p),
-                                      let d = attr[.modificationDate] as? Date,
-                                      d >= runStart else { return nil }
-                                return (d, p)
-                            }
-                            .sorted { $0.0 > $1.0 } ?? []
+                            .map { runDir + "/" + $0 }
+                            .sorted()
                         if produced.isEmpty {
-                            self.pcbMessage = "pcb2gcode reported success but produced no .ngc files in \(safeOutDir)"
+                            self.pcbMessage = "pcb2gcode reported success but produced no .ngc files in \(runDir)"
                         } else {
-                            let names = produced.map { ($0.1 as NSString).lastPathComponent }.joined(separator: ", ")
-                            if let newest = produced.first?.1,
+                            let names = produced.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+                            if let newest = produced.first,
                                (try? URL(fileURLWithPath: newest).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: newest, encoding: .utf8) {
                                 self.loadGCode(text: text, name: (newest as NSString).lastPathComponent)
                             }
                             self.pcbMessage = produced.count > 1
-                                ? "Generated \(produced.count) G-code files: \(names)\nLoaded the newest — ALL are kept in \(safeOutDir)"
-                                : "Generated G-code (loaded below; kept in \(safeOutDir))"
+                                ? "Generated \(produced.count) G-code files: \(names)\nLoaded the newest — ALL are kept in \(runDir)"
+                                : "Generated G-code (loaded below; kept in \(runDir))"
                         }
                     }
                 }

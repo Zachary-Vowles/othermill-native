@@ -350,15 +350,22 @@ public final class PosixSerialPort: @unchecked Sendable {
     /// it actually lets queued bytes (the final M5) leave the port (issue 3).
     public func drainAndClose(timeout: TimeInterval = 0.5) {
         let deadline = Date().addingTimeInterval(timeout)
+        // Round 9 P2-1: the FD is ONLY valid on the io queue — a concurrent
+        // reportDisconnected() closes it there, and an ioctl on a stale
+        // (OS-recycled) descriptor would query an unrelated file.
         while Date() < deadline {
-            stateLock.lock()
-            let f = fd
-            let isClosed = closed
-            stateLock.unlock()
-            guard !isClosed, f >= 0 else { break }
-            var pending: Int32 = 0
-            if ioctl(f, UInt(TIOCOUTQ), &pending) != 0 { break }
-            if pending <= 0 { break }
+            var drained = false
+            ioQueue.sync { [self] in
+                stateLock.lock()
+                let f = fd
+                let isClosed = closed
+                stateLock.unlock()
+                guard !isClosed, f >= 0 else { drained = true; return }
+                var pending: Int32 = 0
+                if ioctl(f, UInt(TIOCOUTQ), &pending) != 0 { drained = true; return }
+                drained = pending <= 0
+            }
+            if drained { break }
             Thread.sleep(forTimeInterval: 0.01)
         }
         close()

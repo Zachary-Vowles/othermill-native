@@ -55,6 +55,12 @@ public final class MachineController: @unchecked Sendable {
     public private(set) var cachedToolUUID: String?
     private var estopWasActive = false
     private var seenLimitAxes: Set<String> = []
+    /// Round 9 P0-2: bumped ONLY when a real {"qr":N} frame arrives. The
+    /// halt planner-empty check requires a FRESH qr (epoch advance) —
+    /// clearFlowControlState() resets lineCredits to 28, so a bare
+    /// credits>=28 test passed instantly with no machine confirmation and
+    /// sent `~` into unflushed motion.
+    private var qrResponseEpoch = 0
 
     // Init handshake — explicit phases so `initialized` can never fire before
     // the configuration cascade finishes (review P1-2)
@@ -347,8 +353,23 @@ public final class MachineController: @unchecked Sendable {
         // deviation must be confirmed on hardware first (issue 19).
         let g2 = machine.type == .armOpenMoko
         var initLines = templates.machineInit(g2: g2)
+        // Round 9 P1-7: NEVER write Bantam kinematics (ja=1000000, mt=600)
+        // to a board whose firmware build is outside the known Othermill
+        // range — the shared VID/PIDs make stock TinyG v2 / Arduino Due
+        // collisions real. The rest of the cascade (read-only profile
+        // setup + status requests) still runs.
+        if g2 {
+            let fb = lock.withLock { firmwareVersion }
+            if fb > 0, !(100..<200).contains(fb) {
+                initLines.removeAll { line in
+                    line.contains("\"ja\"") || line.contains("\"mt\"")
+                }
+                event("WARNING: unrecognized ARM firmware build \(String(format: "%.2f", fb)) — kinematics writes SKIPPED; verify this device before running jobs")
+            }
+        }
         initLines.append("{\"qv\":1}")            // queue reports → planner credits
-        initLines += templates.refreshStatus
+        initLines += refreshLines
+        initLines.append("G21 G90")              // Round 9 P0-6: assert metric+absolute at connect
         initLines += templates.requestSettings
 
         lock.lock()
@@ -781,6 +802,7 @@ public final class MachineController: @unchecked Sendable {
         if let qr = J.int(obj, "qr", in: 0...64) {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
+            qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
             lock.unlock()
             shouldPump = true
         }
@@ -875,6 +897,7 @@ public final class MachineController: @unchecked Sendable {
         if let qr = J.int(r, "qr", in: 0...64) {
             lock.lock()
             flow.processQueueReport(buffersAvailable: qr)
+            qrResponseEpoch &+= 1   // Round 9 P0-2: a REAL qr frame arrived
             lock.unlock()
             pump = true
         }
@@ -961,9 +984,6 @@ public final class MachineController: @unchecked Sendable {
         if let home = J.number(sr, "home") {
             newFlags.homed = (home != 0)
         }
-        if sr["ilck"] != nil || sr["safe"] != nil || sr["estp"] != nil {
-            safetyTelemetrySeen = true
-        }
         if let spc = J.int(sr, "spc", in: 0...3) {
             s.spindleState = spc
         }
@@ -1004,16 +1024,24 @@ public final class MachineController: @unchecked Sendable {
         } else if homedNow && !oldFlags.homed {
             fireOnce("homed")
         }
-        // Release a jog/home operation claim once motion ended (two-edge: we
-        // must have SEEN motion first, so a claim made while idle is not
-        // dropped instantly) (issue 18)
+        // Release a JOG claim once motion ended (two-edge: we must have SEEN
+        // motion first, so a claim made while idle is not dropped instantly)
+        // (issue 18). Round 9 P1-2: ONLY jogging — the probe's first staging
+        // rapid (G53 G0 Z<startZ>) produced a motion→idle edge that released
+        // .probing BEFORE G38.2 ever touched, and homing has its own
+        // two-edge completion above.
         let opFinished = lock.withLock { () -> Bool in
-            guard activeOperation != .none else { return false }
+            guard activeOperation == .jogging else { return false }
             if !flags.idle { sawOperationMotion = true }
             return sawOperationMotion && flags.idle
         }
         if opFinished { releaseOperation() }
 
+        // Round 9 P2-2: only NUMERIC safety fields count — a {"safe":null}
+        // key present in the profile must not mark telemetry as seen.
+        if J.int(sr, "ilck") != nil || J.int(sr, "safe") != nil || J.int(sr, "estp", in: 0...7) != nil {
+            safetyTelemetrySeen = true
+        }
         // safety fields (§5.2) — abort any active stream the instant the
         // cover opens or the e-stop/ESC trips (NO locks held here)
         var safetyTrip = false
@@ -1120,31 +1148,38 @@ public final class MachineController: @unchecked Sendable {
         let coords = J.object(prb, "c") ?? prb
         // polarity per firmware: e != 0 → probe SUCCEEDED (contact made)
         let e = J.int(prb, "e") ?? 0
-        guard e != 0, let z = J.number(coords, "z") else {
-            if gen == lock.withLock({ probeGeneration }) {
-                releaseOperation()   // failed probe: nothing left to isolate
-                cb(.failure(CoreError.unsupported("probe failed (no contact)")))
-            }
-            return
-        }
-        let result = MachinePosition(x: J.number(coords, "x") ?? 0,
+        let z = J.number(coords, "z")
+        let result: MachinePosition?
+        let failureMessage: String
+        if e != 0, let z {
+            result = MachinePosition(x: J.number(coords, "x") ?? 0,
                                      y: J.number(coords, "y") ?? 0,
                                      z: z)
-        // Round 8 P0-3: prb arrives while `G91 G0 z<retract>` and `G90` are
-        // STILL queued/executing. Release .probing here and the UI re-enables
-        // jogs / origin writes in incremental mode mid-retract. Hold the
-        // completion (and the operation claim) until the machine is
-        // quiescent. The completion lives in probeSettleCompletion from here
-        // on, so cancel()/estop/disconnect (failAllPending) can still fail
-        // it — and a superseded probe can never complete (gen guard).
+            failureMessage = ""
+        } else {
+            result = nil
+            failureMessage = "probe failed (no contact)"
+            // Round 9 P1-2: no contact — the queued retract + G90 are STILL
+            // in flight. Restore absolute mode now; settle below releases.
+            enqueue([("G21 G90", .gcode)])
+        }
+        // Round 8 P0-3 / Round 9 P1-2: prb arrives while `G91 G0 z<retract>`
+        // and `G90` are STILL queued/executing. Release .probing here and
+        // the UI re-enables jogs / origin writes in incremental mode
+        // mid-retract. Hold the completion (and the operation claim) until
+        // the HOST QUEUE is empty AND the machine is quiescent. The
+        // completion lives in probeSettleCompletion from here on, so
+        // cancel()/estop/disconnect (failAllPending) can still fail it —
+        // and a superseded probe can never complete (gen guard).
         let settle = DispatchWorkItem { [weak self] in
             guard let self else { return }
             var settled = false
-            for _ in 0..<40 {                        // ≤4 s; retract is ≤2 mm
+            for _ in 0..<60 {                        // ≤6 s; retract is ≤2 mm
                 if self.lock.withLock({ self.probeGeneration }) != gen { return }
                 if !self.isConnected { break }       // link gone: report failure below
+                let queueEmpty = self.lock.withLock { self.queue.isEmpty }
                 let st = self.lock.withLock { self.status.stat }
-                if !st.isMoving && st != .hold { settled = true; break }
+                if queueEmpty, !st.isMoving, st != .hold { settled = true; break }
                 Thread.sleep(forTimeInterval: 0.1)
             }
             self.lock.lock()
@@ -1153,11 +1188,16 @@ public final class MachineController: @unchecked Sendable {
             self.lock.unlock()
             guard let pending else { return }        // failed by cancel/estop/superseded
             self.releaseOperation()
-            if settled, self.isConnected {
-                pending(.success(result))
-            } else {
-                self.enqueue([("G21 G90", .gcode)])  // modal may still be G91
-                pending(.failure(CoreError.unsupported("probe aborted before settling — absolute mode restored")))
+            switch (settled, self.isConnected, result) {
+            case (true, true, .some(let r)):
+                pending(.success(r))
+            default:
+                if result != nil {
+                    self.enqueue([("G21 G90", .gcode)])   // modal may still be G91
+                    pending(.failure(CoreError.unsupported("probe aborted before settling — absolute mode restored")))
+                } else {
+                    pending(.failure(CoreError.unsupported(failureMessage)))
+                }
             }
         }
         lock.lock()
@@ -1175,8 +1215,17 @@ public final class MachineController: @unchecked Sendable {
         sendInit("sr")
     }
 
+    /// Round 9 P2-4: `{"rx":""}` is AVR-only — on ARM firmware an
+    /// unknown-name error status (>= 9) for it is stream-fatal and would
+    /// abort a probe/stream spuriously. Filter it out everywhere.
+    private var refreshLines: [String] {
+        machine.type == .avrFTDI
+            ? templates.refreshStatus
+            : templates.refreshStatus.filter { !$0.contains("rx") }
+    }
+
     public func refreshStatus() {
-        enqueue(templates.refreshStatus.map { ($0, LineType.request) })
+        enqueue(refreshLines.map { ($0, LineType.request) })
     }
 
     public func readSettings(completion: (() -> Void)? = nil) {
@@ -1201,6 +1250,41 @@ public final class MachineController: @unchecked Sendable {
         cancelJogResumeTimer()
         // do NOT touch haltWork: a pending cancel()'s M5 must still land
         sendLineRaw("!\n")
+    }
+
+    /// Round 9 P1-6: SYNCHRONOUS last-resort halt for imminent system sleep.
+    /// The willSleep notification returns almost immediately — macOS then
+    /// suspends USB, so any Task hop or the 2.5 s settle means the halt
+    /// bytes never reach the wire. This writes `!` and `M5` (and exits Hold
+    /// with `~` so the M5 executes) directly on the caller's thread with
+    /// bounded writes, no deferred work. The full cancel() sequence (flush,
+    /// retract, verification) cannot run under sleep pressure — raw feedhold
+    /// + spindle stop is the physically meaningful minimum.
+    public func emergencyHaltSync() {
+        cancelJogResumeTimer()
+        lock.lock()
+        haltEpoch &+= 1          // invalidate any pending halt work
+        let prior = haltWork
+        haltWork = nil
+        lock.unlock()
+        prior?.cancel()
+        _ = sendLineRaw("!\n")   // feedhold: decel now
+        _ = sendLineRaw("M5\n")  // spindle off command (runs once not in Hold)
+        _ = sendLineRaw("%\n")   // planner flush (harmless on AVR: qf handled below)
+        if machine.type == .avrFTDI { _ = sendLineRaw("{\"qf\":\"\"}\n") }
+    }
+
+    /// Round 9 P1-8: soft-alarm clear ({"clear":null}) — TinyG's standard
+    /// alarm-reset. Gated on an alarm actually being latched, a closed
+    /// cover and no E-stop (a hardware condition must be fixed first).
+    public func clearAlarm() throws {
+        let f = flagsSnapshot()
+        guard f.connected else { throw CoreError.machineNotConnected }
+        guard f.alarmed else { throw CoreError.unsupported("no alarm latched") }
+        guard !f.interlock else { throw CoreError.interlockOpen }
+        guard !f.estop else { throw CoreError.estopActive }
+        sendLineRaw("{\"clear\":null}\n")
+        refreshStatus()
     }
 
     /// Cycle resume `~\n`.
@@ -1229,9 +1313,6 @@ public final class MachineController: @unchecked Sendable {
         // sendLineRaw is the exact path processEstop already uses from the
         // read thread, so this cannot deadlock.
         let safetyStop = isSafetyStop(reason)
-        // A probe abort must restore absolute mode: the flush below will
-        // discard the probe sequence's trailing G90/G21 (P0-3).
-        let wasProbe = lock.withLock { activeOperation == .probing }
         _ = sendLineRaw("!\n")
         // Then wait for deceleration to settle, THEN the planner flush (raw,
         // out-of-band). Order matters (issue 8):
@@ -1251,7 +1332,7 @@ public final class MachineController: @unchecked Sendable {
                 self.sendLineRaw("%\n")               // ARM: real-time queue-flush char
             }
             self.runHaltSteps(epoch: epoch, wantsRetract: retractZ,
-                              safetyStop: safetyStop, restoreModal: wasProbe)
+                              safetyStop: safetyStop)
         }
         lock.lock()
         haltWork = work
@@ -1311,10 +1392,14 @@ public final class MachineController: @unchecked Sendable {
 
     /// True when the latest status says the spindle is OFF (issue 8):
     /// `spc` (control state) when the profile reports it, `sps` otherwise.
+    /// Round 9 P0-2: a profile that reports NEITHER (Type 1/3 omit spc/sps)
+    /// can never confirm the spindle is off — `spindleSpeed <= 50` on a nil
+    /// report reads 0 and skipped every M5 retry. Unreportable = unconfirmed.
     private var spindleConfirmedOff: Bool {
         lock.withLock {
             if let spc = status.spindleState { return spc == 0 }
-            return status.spindleSpeed <= 50
+            if status.raw["sps"] != nil { return status.spindleSpeed <= 50 }
+            return false   // no spindle telemetry at all: never confirmed
         }
     }
 
@@ -1322,7 +1407,7 @@ public final class MachineController: @unchecked Sendable {
     /// thread). Issues 1 & 8: M5 is unconditional; the retract is re-checked
     /// at execution time; Hold is exited with `~` only after the planner
     /// flush has settled; the spindle is verified off with bounded retries.
-    private func runHaltSteps(epoch: Int, wantsRetract: Bool, safetyStop: Bool, restoreModal: Bool = false) {
+    private func runHaltSteps(epoch: Int, wantsRetract: Bool, safetyStop: Bool) {
         // Runs AFTER `!` → settle → `%`/`{qf}` (see cancel()): the M5 is
         // sent once the flush can no longer sweep it away (issue 8).
         guard haltStepValid(epoch) else { return }
@@ -1352,13 +1437,23 @@ public final class MachineController: @unchecked Sendable {
         // M5s in the RX buffer. With qr == plannerCredits there is NO
         // buffered motion to resume, so `~` moves nothing on any stop class.
         if inHold {
+            // Round 9 P0-2: require a FRESH machine-reported qr. The host-side
+            // lineCredits were reset to 28 by clearFlowControlState() in
+            // cancel(), so a bare `credits >= 28` test passed on iteration 0
+            // with NO machine confirmation — sending `~` into unflushed
+            // motion. Zero the credits and demand a new qr frame.
+            let startQrEpoch = lock.withLock {
+                flow.lineCredits = 0
+                return qrResponseEpoch
+            }
             var plannerEmpty = false
             for _ in 0..<6 {                       // ≤0.9 s of qr confirmations
                 guard haltStepValid(epoch) else { return }
                 sendInit("qr")
                 Thread.sleep(forTimeInterval: 0.15)
                 guard haltStepValid(epoch) else { return }
-                if lock.withLock({ flow.lineCredits >= FlowController.plannerCredits }) {
+                if lock.withLock({ qrResponseEpoch > startQrEpoch &&
+                                   flow.lineCredits >= FlowController.plannerCredits }) {
                     plannerEmpty = true
                     break
                 }
@@ -1405,12 +1500,14 @@ public final class MachineController: @unchecked Sendable {
         lock.lock()
         if haltEpoch == epoch { haltWork = nil }
         lock.unlock()
-        // Round 8 P0-3: an aborted probe leaves the modal distance mode at
-        // G91 (the flush discarded the sequence's trailing G90). Re-assert
-        // metric/absolute AFTER the flush so nothing can inherit incremental.
-        if restoreModal {
-            enqueue([("G21 G90", .gcode)])
-        }
+        // Round 9 P0-6: the flush discards whatever trailing modal-restore
+        // lines the aborted program still had queued — a cancelled G20/G91
+        // job otherwise leaves the firmware in inch/incremental mode, and
+        // the next jog/origin write then misinterprets every coordinate.
+        // Re-assert metric/absolute unconditionally after EVERY halt (the
+        // old code restored only on probe aborts). Two harmless words.
+        // This also covers the Round 8 P0-3 probe-abort case.
+        enqueue([("G21 G90", .gcode)])
         // final status refresh AFTER all halt bytes (issue 16)
         refreshStatus()
     }
@@ -1582,7 +1679,7 @@ public final class MachineController: @unchecked Sendable {
         lines.append(String(format: "G28.3 X%.3f Y%.3f Z%.3f", lims.max.x + 1, lims.max.y + 1, lims.min.z - 1))
         lines.append("G28.2 Z0X0Y0")
         lines.append("M5")            // no staged S word (review P0-1)
-        lines.append(contentsOf: templates.refreshStatus)
+        lines.append(contentsOf: refreshLines)
         enqueue(lines.map { ($0, Self.classify($0)) })
         if let completion {
             onEventOnce("homed", completion)
@@ -1595,7 +1692,11 @@ public final class MachineController: @unchecked Sendable {
     public func probeZ(startZ: Double, distance: Double = -100, speed: Double = 100,
                        completion: ((Result<Double, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
-        do { try tryBeginOperation(.probing) } catch { completion?(.failure(error)); return }
+        // Watchdog sized to the actual travel time + margin (Round 9 P1-2):
+        // the fixed 30 s expired mid-descent on long slow probes.
+        let travelSec = abs(distance) / max(10, speed) * 60.0
+        let probeTimeout = max(15.0, travelSec + 15.0)
+        do { try tryBeginOperation(.probing, watchdogTimeout: probeTimeout + 20.0) } catch { completion?(.failure(error)); return }
         func fail(_ msg: String) {
             releaseOperation()
             completion?(.failure(CoreError.unsupported(msg)))
@@ -1621,8 +1722,12 @@ public final class MachineController: @unchecked Sendable {
         lines.append("M5")                                        // never probe with a spinning tool
         lines.append(String(format: "G53 G0 Z%.3f", startZ))       // setup rapid to probe height
         lines.append(contentsOf: templates.probeCycleStart(axis: "z", pos: distance, speed: speed))
-        // retract clamped to Z travel (round-2 review P1-4)
-        let retract = min(2.0, max(0.0, lims.max.z - startZ))
+        // retract clamped to Z travel (round-2 review P1-4; Round 9 P1-2:
+        // measured from the EXPECTED CONTACT point (startZ + distance), not
+        // startZ — the old clamp went to 0 whenever startZ == max.z, leaving
+        // the probe tip pressed against the board after the touch-off.
+        // Firmware soft limits clamp any residual overshoot.)
+        let retract = min(2.0, max(0.5, lims.max.z - (startZ + distance)))
         let v1 = machine.type == .avrFTDI
         lines.append(contentsOf: templates.probeCycleFinish(
             v1ReprobeRetract: nil,        // V1: skip the slow second probe (no dual-probe race)
@@ -1631,7 +1736,7 @@ public final class MachineController: @unchecked Sendable {
         ))
         lines.append("G90")                                       // ALWAYS restore absolute mode
         lines.append("G21")
-        lines.append(contentsOf: templates.refreshStatus)
+        lines.append(contentsOf: refreshLines)
         lock.lock()
         probeCompletion = { result in
             switch result {
@@ -1646,8 +1751,7 @@ public final class MachineController: @unchecked Sendable {
         lock.unlock()
         // watchdog: a missed prb report must not leave the UI probing forever
         // (travel time + generous margin) (review P1-4.2)
-        let travelSec = abs(distance) / max(10, speed) * 60.0
-        let timeout = max(15.0, travelSec + 15.0)
+        let timeout = probeTimeout
         let wd = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -1677,7 +1781,7 @@ public final class MachineController: @unchecked Sendable {
     /// operation — in ONE critical section, so a second rapid call can never
     /// slip between the gate and the claim before telemetry catches up
     /// (issue 18). Re-claiming the same operation (chained jogs) is allowed.
-    private func tryBeginOperation(_ op: ActiveOperation, requireHomed: Bool = true) throws {
+    private func tryBeginOperation(_ op: ActiveOperation, requireHomed: Bool = true, watchdogTimeout: TimeInterval? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         if !flags.connected { throw CoreError.machineNotConnected }
@@ -1686,12 +1790,13 @@ public final class MachineController: @unchecked Sendable {
         if flags.escRebooting { throw CoreError.estopActive }
         if flags.initializing { throw CoreError.unsupported("machine is initializing") }
         if initFailed { throw CoreError.unsupported("machine identity not confirmed") }
-        // Round 8 P0-4: MachineFlags.interlock/.estop default to FALSE
-        // (safe). An ARM machine that has never reported ilck/safe/estp
-        // telemetry is unverified — admit no motion or spindle until a real
-        // safety report has been seen. V1 (AVR) has no such telemetry by
-        // design; the app gates it behind an explicit operator ack instead.
-        if machine.type != .avrFTDI, !safetyTelemetrySeen {
+        // Round 8 P0-4, narrowed Round 9 P1-1: MachineFlags.interlock/.estop
+        // default to FALSE (safe). ONLY the Type 2 (.armOpenMoko) sr profile
+        // carries ilck/safe/estp — Type 1 (AVR) AND Type 3 (.armAtmel) take
+        // the {{^g2}} profile which omits them (vendor ground truth, issue
+        // #19), so demanding telemetry there bricks the machine forever.
+        // Type 1/3 are gated behind the app's explicit operator ack instead.
+        if machine.type == .armOpenMoko, !safetyTelemetrySeen {
             throw CoreError.unsupported("no safety telemetry (ilck/safe/estp) seen — refusing motion")
         }
         // Round 8 P0-1: `homed` is FALSE on a fresh connect and reset by
@@ -1709,7 +1814,7 @@ public final class MachineController: @unchecked Sendable {
         }
         activeOperation = op
         sawOperationMotion = false
-        armOperationWatchdog(op)
+        armOperationWatchdog(op, timeout: watchdogTimeout)
     }
 
     /// Arms the bounded release watchdog for a claim (Round 7 P1-1). If the
@@ -1718,14 +1823,20 @@ public final class MachineController: @unchecked Sendable {
     /// `stat == .jog` edge — the claim still expires instead of locking out
     /// home/probe/spindle/job forever. Homing gets a longer bound because a
     /// G28 seek legitimately takes several seconds.
-    private func armOperationWatchdog(_ op: ActiveOperation) {
-        let timeout: TimeInterval
-        switch op {
-        case .jogging: timeout = 5
-        case .homing: timeout = 90
-        case .probing: timeout = 30
-        case .none: return
-        }
+    ///
+    /// MUST be called with `lock` ALREADY HELD (Round 9 P0-1): NSLock is
+    /// non-reentrant and the old inner lock.lock() deadlocked every
+    /// connected home()/jog()/probeZ() instantly.
+    private func armOperationWatchdog(_ op: ActiveOperation, timeout override: TimeInterval? = nil) {
+        let timeout: TimeInterval = override ?? {
+            switch op {
+            case .jogging: return 5
+            case .homing: return 90
+            case .probing: return 30
+            case .none: return 0
+            }
+        }()
+        guard op != .none, timeout > 0 else { return }
         let started = Date()
         let wd = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1741,11 +1852,9 @@ public final class MachineController: @unchecked Sendable {
                 self.log("operation \(op) claim expired after \(Int(timeout))s without a motion edge — released", received: false)
             }
         }
-        lock.lock()
         opWatchdog?.cancel()
         opWatchdog = wd
         opWatchdogStarted = started
-        lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: wd)
     }
 
@@ -1769,8 +1878,9 @@ public final class MachineController: @unchecked Sendable {
         if f.escRebooting { throw CoreError.estopActive }
         if f.initializing { throw CoreError.unsupported("machine is initializing") }
         if lock.withLock({ initFailed }) { throw CoreError.unsupported("machine identity not confirmed") }
-        // Round 8 P0-4: same telemetry gate as tryBeginOperation (spindle path).
-        if machine.type != .avrFTDI, !lock.withLock({ safetyTelemetrySeen }) {
+        // Round 8 P0-4 / Round 9 P1-1: same gate as tryBeginOperation —
+        // Type 2 only (Type 1/3 profiles carry no safety telemetry at all).
+        if machine.type == .armOpenMoko, !lock.withLock({ safetyTelemetrySeen }) {
             throw CoreError.unsupported("no safety telemetry (ilck/safe/estp) seen — refusing motion")
         }
         if !f.homed { throw CoreError.notHomed }

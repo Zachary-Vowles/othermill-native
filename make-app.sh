@@ -18,7 +18,17 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Othermill"
 # SwiftPM's Bundle.module accessor looks at Bundle.main.bundleURL + name,
 # i.e. directly inside the .app root (NOT Contents/Resources) — review P2-1
-[[ -d "$RESBUNDLE" ]] && cp -R "$RESBUNDLE" "$APP/"
+# Round 9 P2-3: the resource bundle MUST live inside Contents/Resources/ —
+# at the .app root Apple codesign/notarytool reject the bundle ("unsealed
+# contents present in the bundle root"), leaving the safety-critical .nc
+# templates outside the sealed envelope. Fail loudly if missing: a signed
+# app without its .nc templates bricks every machine interaction at runtime.
+if [[ ! -d "$RESBUNDLE" ]]; then
+    echo "ERROR: missing resource bundle at $RESBUNDLE" >&2
+    exit 1
+fi
+mkdir -p "$APP/Contents/Resources"
+cp -R "$RESBUNDLE" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,16 +60,21 @@ PLIST
 if [ -n "${SIGN_IDENTITY:-}" ] && [ "${SIGN_IDENTITY}" != "-" ]; then
     codesign --force --options runtime --timestamp \
         --sign "${SIGN_IDENTITY}" "$APP"
+    # Round 9 P2-3: a broken seal must fail the build, not ship.
+    codesign --verify --deep --strict --verbose=2 "$APP"
     echo "Signed $APP with '${SIGN_IDENTITY}'"
     if [ -n "${NOTARY_PROFILE:-}" ]; then
-        ZIP="${APP%.app}.zip"
-        ditto -c -k --keepParent "$APP" "$ZIP"
-        xcrun notarytool submit "$ZIP" --keychain-profile "${NOTARY_PROFILE}" --wait
+        # Round 9 P2-3: stage the upload archive in a private temp dir so a
+        # failed notarization never leaves a stray zip and never collides.
+        TMPSTAGE="$(mktemp -d)"
+        trap 'rm -rf "$TMPSTAGE"' EXIT
+        ditto -c -k --keepParent "$APP" "$TMPSTAGE/Othermill.zip"
+        xcrun notarytool submit "$TMPSTAGE/Othermill.zip" --keychain-profile "${NOTARY_PROFILE}" --wait
         xcrun stapler staple "$APP"
-        rm -f "$ZIP"
         echo "Notarized + stapled $APP"
     fi
 else
     codesign --force --sign - --options runtime "$APP"
+    codesign --verify --deep --strict "$APP"
 fi
 echo "Built $APP (drag to /Applications or run: open $APP)"

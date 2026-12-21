@@ -133,8 +133,10 @@ case "status":
             let spc = s.spindleState ?? 0
             let sps = Int(s.spindleSpeed)
             let on = (s.spindleState != nil ? (spc != 0) : (sps > 50))
-            print(String(format: "spindle: %-7s spc=%d sps=%d  (stat=%d mpos z=%.3f)",
-                         on ? "RUNNING" : "off", spc, sps, s.stat.rawValue, s.mpos.z))
+            // Round 9 P1-5: `%s` in String(format:) expects a C char* —
+            // passing a Swift String is undefined behaviour (EXC_BAD_ACCESS).
+            let state = (on ? "RUNNING" : "off").padding(toLength: 7, withPad: " ", startingAt: 0)
+            print("spindle: \(state) spc=\(spc) sps=\(sps)  (stat=\(s.stat.rawValue) mpos z=\(String(format: "%.3f", s.mpos.z)))")
         }
         print("watching spindle — run Cancel / Quit / Ctrl-C on the other process, then Ctrl-C here")
         dispatchMain()
@@ -216,7 +218,12 @@ case "home":
             semaphore.signal()
         }
     }
-    semaphore.wait()
+    // Round 9 P1-5: a homing alarm or disconnect never fires the
+    // completion — wait bounded instead of hanging forever.
+    let homeTimeout = Double(arg("--timeout") ?? "120") ?? 120
+    if semaphore.wait(timeout: .now() + homeTimeout) == .timedOut {
+        print("home timed out after \(Int(homeTimeout))s — check the machine (alarm? switches?)")
+    }
 
 case "probe":
     guard let machine = try? findMachine() else { exit(1) }
@@ -322,7 +329,15 @@ case "send":
                 return
             }
             let lims = c.limits
-            let (bmin, bmax) = (b.min, b.max)
+            // Round 9 P1-5: bounds are in the WORK frame — convert to
+            // machine frame with the live work origin (mpos − pos, falling
+            // back to ofs) before comparing against machine travel.
+            let s = c.status
+            let w = SIMD3<Double>(
+                s.raw["posx"] != nil ? s.mpos.x - s.pos.x : (s.raw["ofsx"] ?? 0),
+                s.raw["posy"] != nil ? s.mpos.y - s.pos.y : (s.raw["ofsy"] ?? 0),
+                s.raw["posz"] != nil ? s.mpos.z - s.pos.z : (s.raw["ofsz"] ?? 0))
+            let (bmin, bmax) = (b.min + w, b.max + w)
             if bmax.x > lims.max.x || bmin.x < lims.min.x ||
                bmax.y > lims.max.y || bmin.y < lims.min.y ||
                bmax.z > lims.max.z || bmin.z < lims.min.z {
@@ -333,7 +348,11 @@ case "send":
                 return
             }
         }
-        c.runProgram([line]) { result in
+        // Round 9 P1-5: stream the canonical lines as INDIVIDUAL entries —
+        // joining them into one newline-joined string made the whole
+        // program a single flow-control credit and corrupted accounting.
+        let linesToSend = line.components(separatedBy: "\n").filter { !$0.isEmpty }
+        c.runProgram(linesToSend) { result in
             print("send result: \(result)")
             Thread.sleep(forTimeInterval: 1.0)
             c.disconnect()
@@ -342,6 +361,26 @@ case "send":
         }
     }
     semaphore.wait()
+
+case "clear-alarm":
+    // Round 9 P1-8: soft-alarm reset ({"clear":null}) — an operator path
+    // to clear a latched alarm after fixing the cause, then re-home.
+    guard let machine = try? findMachine() else { exit(1) }
+    let c = makeController(machine)
+    DispatchQueue.global().async {
+        guard connectAndWaitInit(c) else { print("failed to connect or init timed out"); semaphore.signal(); return }
+        installSignalHalt(c)
+        do {
+            try c.clearAlarm()
+            print("alarm cleared — re-home before any motion")
+        } catch {
+            print("clear refused: \(error)")
+        }
+        Thread.sleep(forTimeInterval: 1.0)
+        c.disconnect()
+        semaphore.signal()
+    }
+    if semaphore.wait(timeout: .now() + 30) == .timedOut { print("timed out") }
 
 default:
     usage()

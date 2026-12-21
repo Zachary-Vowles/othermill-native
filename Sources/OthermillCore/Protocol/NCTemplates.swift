@@ -7,7 +7,12 @@ public struct NCTemplates {
     public let templates: [String: String]
 
     public init(bundle: Bundle? = nil) throws {
-        let bundle = bundle ?? Bundle.module
+        // Round 9 P2-3: prefer the app-bundle copy of the resource bundle
+        // (Contents/Resources/) — Bundle.module's hardcoded .build/ path
+        // only resolves on the build machine.
+        let bundle = bundle ?? Bundle.main.resourceURL
+            .map { URL(fileURLWithPath: $0.path).appendingPathComponent("OthermillNative_OthermillCore.bundle") }
+            .flatMap { Bundle(url: $0) } ?? Bundle.module
         var map: [String: String] = [:]
         let names = ["Jog", "MachineInit", "PostCancel", "ProbeCycleFinish", "ProbeCycleStart",
                      "RefreshStatus", "RequestCoordinates", "RequestSettings", "SetCachedBracket",

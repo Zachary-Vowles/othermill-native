@@ -28,38 +28,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Closing the window does not run applicationShouldTerminate — track
-        // the key window so Cmd-W/close must halt an active job first (issue 21)
-        if let w = NSApp.keyWindow { track(window: w) }
+        // Round 9 P0-5: SwiftUI ALWAYS installs its own NSWindowDelegate on
+        // managed windows, so `w.delegate == nil` was never true and
+        // windowShouldClose was dead code — a mid-cut Cmd-W closed the
+        // window with no halt. Route last-window-close into
+        // applicationShouldTerminate (which warns + halts), and keep a
+        // willCloseNotification safety net for any window teardown.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let w = note.object as? NSWindow else { return }
+            guard w === self.trackedWindow else { return }
+            guard let model = self.model, model.connected else { return }
+            let active = model.streaming || model.spindleRunning || model.probing || !model.flags.idle
+            if active {
+                model.appendLog("-- window closing while a job is active — halting --", received: false)
+                model.emergencyStop()
+            }
+        }
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] note in
             guard let self, let w = note.object as? NSWindow else { return }
-            self.track(window: w)
+            self.trackedWindow = w
         }
     }
 
-    private func track(window w: NSWindow) {
-        guard trackedWindow !== w, w.delegate == nil else { return }   // never steal a delegate
-        trackedWindow = w
-        w.delegate = self
+    /// Round 9 P0-5: closing the last window must go through the terminate
+    /// path (which warns about active jobs and halts) instead of leaving an
+    /// app running with no window and a spinning spindle.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
     }
 
-    /// Closing the window mid-cut must halt the machine first (issue 21).
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard let model, model.connected else { return true }
-        let active = model.streaming || model.spindleRunning || model.probing || !model.flags.idle
-        guard active else { return true }
-        let alert = NSAlert()
-        alert.messageText = "A job appears to be active."
-        alert.informativeText = "Close anyway? The spindle will be stopped and the planner flushed before the window closes."
-        alert.addButton(withTitle: "Stop Machine & Close")
-        alert.addButton(withTitle: "Cancel")
-        alert.alertStyle = .warning
-        if alert.runModal() == .alertSecondButtonReturn { return false }
-        model.emergencyStop()
-        return true
-    }
+    /// Closing the window mid-cut is handled by the willCloseNotification
+    /// observer + applicationShouldTerminateAfterLastWindowClosed (Round 9
+    /// P0-5 — the old windowShouldClose was dead code under SwiftUI).
 
     /// Quitting mid-cut must halt the machine first (review P0-3.4).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

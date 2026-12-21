@@ -339,12 +339,12 @@ struct ContentView: View {
                 HStack(spacing: 20) {
                     // XY Pad
                     VStack(spacing: 6) {
-                        MomentaryJogButton(label: "Y+", icon: "chevron.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                        MomentaryJogButton(label: "Y+", icon: "chevron.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                             model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "y", positive: true)).1 : model.jog(axis: "y", direction: 1)
                         } onRelease: { model.stopJog() }
 
                         HStack(spacing: 6) {
-                            MomentaryJogButton(label: "X−", icon: "chevron.left", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            MomentaryJogButton(label: "X−", icon: "chevron.left", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                                 model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "x", positive: false)).1 : model.jog(axis: "x", direction: -1)
                             } onRelease: { model.stopJog() }
 
@@ -353,12 +353,12 @@ struct ContentView: View {
                                 .frame(width: 44, height: 44)
                                 .overlay(Text("XY").font(.caption2.bold()).foregroundStyle(.secondary))
 
-                            MomentaryJogButton(label: "X+", icon: "chevron.right", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                            MomentaryJogButton(label: "X+", icon: "chevron.right", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                                 model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "x", positive: true)).1 : model.jog(axis: "x", direction: 1)
                             } onRelease: { model.stopJog() }
                         }
 
-                        MomentaryJogButton(label: "Y−", icon: "chevron.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                        MomentaryJogButton(label: "Y−", icon: "chevron.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                             model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "y", positive: false)).1 : model.jog(axis: "y", direction: -1)
                         } onRelease: { model.stopJog() }
                     }
@@ -368,11 +368,11 @@ struct ContentView: View {
                     // Z Column
                     VStack(spacing: 10) {
                         Text("Z Height").font(.caption2.bold()).foregroundStyle(.secondary)
-                        MomentaryJogButton(label: "Z+", icon: "arrow.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                        MomentaryJogButton(label: "Z+", icon: "arrow.up", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                             model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "z", positive: true)).1 : model.jog(axis: "z", direction: 1)
                         } onRelease: { model.stopJog() }
 
-                        MomentaryJogButton(label: "Z−", icon: "arrow.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled) {
+                        MomentaryJogButton(label: "Z−", icon: "arrow.down", continuous: model.continuousJogMode, enabled: model.jogGestureEnabled, jogActive: model.continuousJogActive) {
                             model.continuousJogMode ? (model.beginContinuousJog(), model.jogTowardLimit(axis: "z", positive: false)).1 : model.jog(axis: "z", direction: -1)
                         } onRelease: { model.stopJog() }
                     }
@@ -536,6 +536,15 @@ struct ContentView: View {
                     .disabled(!model.motionAllowed || model.streaming || model.parsed == nil ||
                               !model.programSafetyIssues.isEmpty)
 
+                    Button(action: model.cancelStream) {
+                        // Round 9 P2-4: the operator abort path existed in the
+                        // model but was never wired to the UI — add it.
+                        Label("Cancel & Retract", systemImage: "stop.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .disabled(!model.streaming && !model.spindleRunning)
+
                     Button(action: model.pauseStream) {
                         Label("Pause", systemImage: "pause.fill")
                     }
@@ -621,6 +630,10 @@ struct MomentaryJogButton: View {
     let icon: String
     let continuous: Bool
     let enabled: Bool
+    /// Round 9 P2-4: the model's continuousJogActive — observed so a
+    /// focus-loss stopJog() (which the button cannot see) also clears
+    /// isPressing; otherwise the button stays latched until a second click.
+    var jogActive: Bool = false
     let onPress: () -> Void
     let onRelease: () -> Void
 
@@ -658,6 +671,13 @@ struct MomentaryJogButton: View {
             if isPressing && !nowEnabled {
                 isPressing = false
                 if continuous { onRelease() }
+            }
+        }
+        .onChange(of: jogActive) { nowActive in
+            // Round 9 P2-4: the model stopped the jog out-of-band (focus
+            // loss, disconnect) — un-latch the button to match.
+            if isPressing && !nowActive {
+                isPressing = false
             }
         }
         .onChange(of: continuous) { _ in

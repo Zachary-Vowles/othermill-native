@@ -54,6 +54,7 @@ public enum GCodeParser {
         var absolute = true
         var mm = true
         var sawAbsoluteMove = false   // a positioning move in absolute mode (issue 13)
+        var sawAbsoluteAxes: Set<Character> = []   // Round 9 P1-3: per-axis absolute positioning
         var lastMotionMode: Int?    // modal G0–G3 continuation
 
         func coord(_ raw: Double, axis: Int) -> Double {
@@ -221,14 +222,34 @@ public enum GCodeParser {
                 p.maxRequestedRPM = max(p.maxRequestedRPM, rpm)
             }
 
-            p.streamableLines.append(canonicalLine)
+            // Round 9 P2-4: M2/M30 end-of-program resets modal state on the
+            // firmware — the parser must mirror it or a trailing G20/G91
+            // leaks into the post-program preview.
+            if words.contains(where: { $0.0 == "M" && ($0.1 == 2 || $0.1 == 30) }) {
+                absolute = true
+                mm = true
+                lastMotionMode = nil
+            }
 
             let motionWord = words.first { $0.0 == "G" && [0, 1, 2, 3].contains(Int(exactly: $0.1) ?? -1) }
             if let mw = motionWord { lastMotionMode = Int(mw.1) }
             let hasAxis = words.contains { "XYZ".contains($0.0) }
             let motion = motionWord.map { Int($0.1) } ?? lastMotionMode
-            guard let m = motion, hasAxis else { continue }
-            if absolute { sawAbsoluteMove = true }
+            // Round 9 P0-4: a bare full-circle arc (G2 I… J… with NO X/Y/Z)
+            // is a real 360° sweep on g2core — it must be validated and
+            // bounded, not silently skipped past every soft-limit check.
+            let hasArcCenter = (motion == 2 || motion == 3) &&
+                words.contains { $0.0 == "I" || $0.0 == "J" }
+            guard let m = motion, hasAxis || hasArcCenter else {
+                p.streamableLines.append(canonicalLine)   // non-motion line: stream unchanged
+                continue
+            }
+            if absolute {
+                sawAbsoluteMove = true
+                for (letter, _) in words where "XYZ".contains(letter) {
+                    sawAbsoluteAxes.insert(letter)
+                }
+            }
 
             var target = pos
             var got = false
@@ -241,7 +262,24 @@ public enum GCodeParser {
                 }
             }
 
-            if m == 2 || m == 3, got {
+            // Round 9 P1-3: an incremental move on an axis that was NEVER
+            // positioned in absolute mode has an unknown start point — the
+            // parser's assumed 0 can be tens of mm away from the physical
+            // position, so the soft-limit pre-flight would be fiction.
+            if !absolute, got {
+                let unpositioned = words
+                    .filter { "XYZ".contains($0.0) && !sawAbsoluteAxes.contains($0.0) }
+                    .map { String($0.0) }
+                    .sorted()
+                if !unpositioned.isEmpty {
+                    p.rejected.append((idx, String(t.prefix(120)),
+                                       "G91 moves \(unpositioned.joined(separator: ", ")) which was never positioned in absolute mode — start position unknown"))
+                    continue
+                }
+            }
+
+            var arcRejected = false
+            if m == 2 || m == 3 {
                 // Arc (IJ center form, XY plane): chord-approximate so sweeping
                 // collisions are visible. start == end ⇒ full 360° sweep.
                 // Degenerate arcs (no I/J, or zero radius) are REJECTED rather
@@ -251,27 +289,27 @@ public enum GCodeParser {
                 let j = words.first { $0.0 == "J" }?.1 ?? 0
                 let center = SIMD3<Double>(pos.x + scale(i), pos.y + scale(j), pos.z)
                 let r = simd_length(SIMD2<Double>(pos.x - center.x, pos.y - center.y))
-                guard hasIJ, r > 0.01 else {
+                if !(hasIJ && r > 0.01) {
                     p.rejected.append((idx, String(t.prefix(120)),
                                        "degenerate arc (G2/G3 without a usable I/J radius)"))
-                    continue
+                    arcRejected = true
+                } else {
+                    // Round 8 P1-1: the endpoint must sit on the SAME circle —
+                    // an off-circle endpoint means the real controller feeds a
+                    // spiral (g2core spirals toward the far radius); our chord
+                    // approximation hid the excursion from the soft-limit
+                    // pre-flight. 0.05 mm covers CAM rounding noise only.
+                    let rEnd = simd_length(SIMD2<Double>(target.x - center.x, target.y - center.y))
+                    if abs(rEnd - r) > 0.05 {
+                        p.rejected.append((idx, String(t.prefix(120)),
+                                           String(format: "arc endpoint radius %.2f mm off-circle (start radius %.2f mm) — spiral refused", rEnd, r)))
+                        arcRejected = true
+                    }
                 }
-                // Round 8 P1-1: the endpoint must sit on the SAME circle —
-                // an off-circle endpoint means the real controller feeds a
-                // spiral (g2core spirals toward the far radius); our chord
-                // approximation hid the excursion from the soft-limit
-                // pre-flight. 0.05 mm covers CAM rounding noise only.
-                let rEnd = simd_length(SIMD2<Double>(target.x - center.x, target.y - center.y))
-                if abs(rEnd - r) > 0.05 {
-                    p.rejected.append((idx, String(t.prefix(120)),
-                                       String(format: "arc endpoint radius %.2f mm off-circle (start radius %.2f mm) — spiral refused", rEnd, r)))
-                    continue
-                }
-                if r > 0.01 {
+                if !arcRejected {
                     let start = SIMD2<Double>(pos.x, pos.y)
-                    let end = SIMD2<Double>(target.x, target.y)
                     let a0 = atan2(start.y - center.y, start.x - center.x)
-                    var a1 = atan2(end.y - center.y, end.x - center.x)
+                    var a1 = atan2(target.y - center.y, target.x - center.x)
                     let full = abs(a1 - a0) < 1e-9
                     if m == 2 && (a1 > a0 || full) { a1 -= 2 * .pi }      // CW
                     if m == 3 && (a1 < a0 || full) { a1 += 2 * .pi }      // CCW
@@ -297,12 +335,18 @@ public enum GCodeParser {
                     pos = target
                     got = false
                 }
-            }
-
-            if got {
+            } else if got {
                 p.segments.append(ToolpathSegment(from: pos, to: target,
                                                   rapid: m == 0, line: idx))
                 pos = target
+            }
+
+            // Round 9 P0-4: the line is appended to streamableLines only
+            // AFTER every validation passed — the old order appended BEFORE
+            // the arc checks, so rejected arcs (degenerate/spiral/unbounded
+            // full circles) still reached the wire.
+            if !arcRejected {
+                p.streamableLines.append(canonicalLine)
             }
         }
 
