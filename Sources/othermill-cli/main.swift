@@ -10,6 +10,7 @@ func usage() {
     USAGE:
       \(prog) list                         Discover connected Othermill machines
       \(prog) status [--wait <seconds>]    Connect, run MachineInit, print live sr + interlock state
+      \(prog) status --watch-spindle       Watch spindle state (spc/sps/stat) until Ctrl-C — issue #8 test
       \(prog) jog --axis <x|y|z> [--delta <mm>] [--target <mm>]   Single-step jog (safe, gated)
       \(prog) home                         Run the guided homing program
       \(prog) probe [--start <mm>] [--dist <mm>] [--speed <mm/min>]  G38.2 Z-probe
@@ -125,6 +126,19 @@ case "status":
     let c = makeController(machine)
     print("connecting + MachineInit…")
     guard connectAndWaitInit(c) else { print("failed to open serial port"); exit(1) }
+    // issue #8 verification: watch spc/sps + stat while a cut is halted
+    if flag("--watch-spindle") {
+        installSignalHalt(c)
+        c.onStatus = { s in
+            let spc = s.spindleState ?? 0
+            let sps = Int(s.spindleSpeed)
+            let on = (s.spindleState != nil ? (spc != 0) : (sps > 50))
+            print(String(format: "spindle: %-7s spc=%d sps=%d  (stat=%d mpos z=%.3f)",
+                         on ? "RUNNING" : "off", spc, sps, s.stat.rawValue, s.mpos.z))
+        }
+        print("watching spindle — run Cancel / Quit / Ctrl-C on the other process, then Ctrl-C here")
+        dispatchMain()
+    }
     print("initialized — live status follows (Ctrl-C to stop)")
     let wait = Double(arg("--wait") ?? "10") ?? 10
     DispatchQueue.global().asyncAfter(deadline: .now() + wait) {

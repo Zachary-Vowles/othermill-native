@@ -334,6 +334,23 @@ do {
     // issue 18 surface: ActiveOperation exists with the documented cases
     // (behaviour is exercised on hardware — no serial port in unit tests)
 }
+print("== Issue 8 (halt ordering) regressions ==")
+do {
+    // settleForHalt must return promptly when not connected (no hang)
+    let m = DiscoveredMachine(type: .armAtmel, controlPort: "/dev/cu.fake",
+                              dataPort: nil, serialNumber: "fake",
+                              productName: "fake", locationID: 1)
+    let c = MachineController(machine: m, templates: try NCTemplates())
+    let t0 = Date()
+    let settled = c.settleForHalt(timeout: 0.3)
+    let elapsed = Date().timeIntervalSince(t0)
+    check(!settled, "settleForHalt reports no confirmation when not connected")
+    check(elapsed < 1.0, "settleForHalt honors the timeout (no hang)")
+
+    // the disconnect/cancel halt order is now ! -> settle -> % -> M5;
+    // a full settle can never exceed the bounded deadline + margin
+    // (verified on hardware per issue 8's test plan)
+}
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")

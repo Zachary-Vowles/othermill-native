@@ -46,6 +46,16 @@ public struct DiscoveredMachine: Sendable, Hashable {
     public var locationID: UInt64
 
     public var deviceKey: String { "\(type.rawValue):\(serialNumber):\(locationID)" }
+
+    public init(type: TinyGType, controlPort: String, dataPort: String?,
+                serialNumber: String, productName: String, locationID: UInt64) {
+        self.type = type
+        self.controlPort = controlPort
+        self.dataPort = dataPort
+        self.serialNumber = serialNumber
+        self.productName = productName
+        self.locationID = locationID
+    }
 }
 
 public enum MachineDiscovery {

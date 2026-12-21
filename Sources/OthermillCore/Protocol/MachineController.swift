@@ -226,12 +226,17 @@ public final class MachineController: @unchecked Sendable {
         }
         invalidateHalt()
         sendLineRaw("!\n")
+        // Wait (bounded, ≤2.5 s) for feedhold deceleration to finish BEFORE
+        // the planner flush: an M5 sent while the machine is still in Hold
+        // is either queued (won't run) or swept away by the `%` flush — the
+        // spindle keeps spinning after quit/Ctrl-C (issue 8).
+        settleForHalt(timeout: 2.5)
         if machine.type == .avrFTDI {
             sendLineRaw("{\"qf\":\"\"}\n")
         } else {
             sendLineRaw("%\n")
         }
-        Thread.sleep(forTimeInterval: 0.15)   // feedhold decel + planner flush
+        Thread.sleep(forTimeInterval: 0.15)   // let the planner flush land
         sendLineRaw("M5\n")
         if machine.type == .avrFTDI { sendInit("rx") }
         failAllPending(reason: .machineNotConnected)
@@ -1123,26 +1128,31 @@ public final class MachineController: @unchecked Sendable {
         haltWork = nil
         lock.unlock()
         prior?.cancel()
-        // 1. feedhold + planner flush (raw, out-of-band). NO TCOFLUSH: the
-        // kernel TX queue holds only COMPLETE lines, and wiping it can leave
-        // a half-line in the firmware buffer that the next M5 would splice
-        // onto (issue 7). `!` + `%` discard those lines on the machine.
-        sendLineRaw("!\n")
-        if machine.type == .avrFTDI {
-            sendLineRaw("{\"qf\":\"\"}\n")   // AVR: JSON queue flush
-        } else {
-            sendLineRaw("%\n")               // ARM: real-time queue-flush char
-        }
-        // 2. delayed halt sequence on a private serial queue — never the read
-        // thread, and invalidated by a newer cancel/connect/disconnect/job
+        // 1. feedhold FIRST, then wait for deceleration to settle, THEN the
+        // planner flush (raw, out-of-band). Order matters (issue 8):
+        // a) an M5 sent while the machine is in Hold never runs, and
+        // b) an M5 sitting in the RX buffer is discarded WITH the planner by
+        // the deferred `%` flush. Settling first guarantees M5 lands AFTER.
+        // NO TCOFLUSH (issue 7): `!` + `%` discard the in-flight lines on
+        // the machine. The settle runs on the halt queue, never on the
+        // serial read thread.
         let safetyStop = isSafetyStop(reason)
         let work = DispatchWorkItem { [weak self] in
-            self?.runHaltSteps(epoch: epoch, wantsRetract: retractZ, safetyStop: safetyStop)
+            guard let self, self.haltStepValid(epoch) else { return }
+            self.sendLineRaw("!\n")
+            self.settleForHalt(timeout: 2.5)
+            guard self.haltStepValid(epoch) else { return }
+            if self.machine.type == .avrFTDI {
+                self.sendLineRaw("{\"qf\":\"\"}\n")   // AVR: JSON queue flush
+            } else {
+                self.sendLineRaw("%\n")               // ARM: real-time queue-flush char
+            }
+            self.runHaltSteps(epoch: epoch, wantsRetract: retractZ, safetyStop: safetyStop)
         }
         lock.lock()
         haltWork = work
         lock.unlock()
-        haltQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
+        haltQueue.asyncAfter(deadline: .now() + 0.05, execute: work)
         // 3. host-side cleanup; dangling completions fail fast. NO
         // refreshStatus() here — status polling must not contend with the
         // halt bytes (issue 16); runHaltSteps refreshes at the very end.
@@ -1165,20 +1175,50 @@ public final class MachineController: @unchecked Sendable {
         isConnected && lock.withLock { haltEpoch == epoch }
     }
 
+    /// Wait (bounded) until the machine reports a post-feedhold state
+    /// (Hold / Stop / End) after `!` (issue 8). MUST be called off the
+    /// serial read thread. Returns true when the halt settled inside the
+    /// deadline; false on timeout or invalidation — callers proceed anyway
+    /// (the M5 retries + verification still protect the spindle) and log.
+    @discardableResult
+    public func settleForHalt(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard isConnected else { return false }
+            let st = lock.withLock { status.stat }
+            if st == .hold || st == .stop || st == .end { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        log("halt settle timeout (\(Int(timeout))s) — sending M5 without Hold/Stop confirmation", received: false)
+        return false
+    }
+
+    /// True when the latest status says the spindle is OFF (issue 8):
+    /// `spc` (control state) when the profile reports it, `sps` otherwise.
+    private var spindleConfirmedOff: Bool {
+        lock.withLock {
+            if let spc = status.spindleState { return spc == 0 }
+            return status.spindleSpeed <= 50
+        }
+    }
+
     /// Delayed halt sequence (runs on `haltQueue`, never the serial read
     /// thread). Issues 1 & 8: M5 is unconditional; the retract is re-checked
     /// at execution time; Hold is exited with `~` only after the planner
     /// flush has settled; the spindle is verified off with bounded retries.
     private func runHaltSteps(epoch: Int, wantsRetract: Bool, safetyStop: Bool) {
+        // Runs AFTER `!` → settle → `%`/`{qf}` (see cancel()): the M5 is
+        // sent once the flush can no longer sweep it away (issue 8).
         guard haltStepValid(epoch) else { return }
         requestSR()
-        // early M5 (covers short decel; re-sent after the flush settles)
+        Thread.sleep(forTimeInterval: 0.15)          // let the planner flush land
         _ = sendLineRaw("M5\n")
         if machine.type == .avrFTDI { sendInit("rx") }
 
-        // Wait (bounded, ≤2.5 s) for the feedhold + planner flush to settle
+        // Wait (bounded, ≤1 s) for the machine to leave Run and reach Hold —
+        // an M5 queued in the RX buffer does not execute while running.
         var inHold = false
-        for _ in 0..<25 {
+        for _ in 0..<10 {
             guard haltStepValid(epoch) else { return }
             let st = lock.withLock { status.stat }
             if st == .hold { inHold = true; break }
@@ -1212,22 +1252,21 @@ public final class MachineController: @unchecked Sendable {
             }
         }
 
-        // Verify the spindle is off; an M5 sent before the `%` flush landed
-        // may have been discarded with the planner (issue 8) → retry.
+        // Verify the spindle is off with a fresh `sr` (issue 8: "confirm
+        // spc == 0 in a status report, and retry if it isn't"). M5 does not
+        // execute while the machine is in Hold, so the `~` above (operator
+        // cancel, planner confirmed empty) gives it the chance to run first.
         for attempt in 0..<3 {
             guard haltStepValid(epoch) else { return }
+            if spindleConfirmedOff { break }
             _ = sendLineRaw("M5\n")
             if machine.type == .avrFTDI { sendInit("rx") }
             requestSR()
             Thread.sleep(forTimeInterval: 0.3)
             guard haltStepValid(epoch) else { return }
-            let running = lock.withLock { () -> Bool in
-                if let spc = status.spindleState { return spc != 0 }
-                return status.spindleSpeed > 50
-            }
-            if !running { break }
+            if spindleConfirmedOff { break }
             if attempt == 2 {
-                log("halt: spindle still reports running after 3× M5", received: false)
+                log("halt: spindle still reports running after 3× M5 — check manually", received: false)
             }
         }
         guard haltStepValid(epoch) else { return }
