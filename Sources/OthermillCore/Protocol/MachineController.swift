@@ -953,8 +953,35 @@ public final class MachineController: @unchecked Sendable {
             let st = J.int(er, "st") ?? 0
             let msg = J.string(er, "msg") ?? ""
             log("ER \(st) \(msg)", received: true)
+            processException(status: st, message: msg)
         }
         if shouldPump { pump() }
+    }
+
+    /// `{"er":{…}}` exception reports. After a hard alarm (cm_hard_alarm) the
+    /// firmware's main loop stops before it reaches status reports, so this
+    /// line is the only notice the host ever gets: no `stat` follows it.
+    private func processException(status: Int, message: String) {
+        // STAT_LIMIT_SWITCH_HIT: 76 in TinyG (AVR), 204 in g2 (ARM)
+        if status == (machine.type == .avrFTDI ? 76 : 204) {
+            mcuShutDown("\(message) (\(status))")
+            return
+        }
+        // Other codes range from a harmless report to a shutdown. A mill that
+        // is still running answers a status request; one that shut down can't.
+        let before = lock.withLock { srEpoch }
+        requestSR()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.isConnected,
+                  self.lock.withLock({ self.srEpoch == before && !self._flags.alarmed }) else { return }
+            self.mcuShutDown("\(message) (\(status)), and no status since")
+        }
+    }
+
+    /// Takes the same path as a reported `stat` 11.
+    private func mcuShutDown(_ reason: String) {
+        event("Mill shut down: \(reason). Restart the mill and home it again.")
+        processStatusResponse(["stat": CombinedState.shutdown.rawValue])
     }
 
     /// Applies a `{"r":{…}}` response. Returns true when the flow-control
