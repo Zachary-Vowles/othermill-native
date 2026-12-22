@@ -50,6 +50,7 @@ public final class MachineController: @unchecked Sendable {
     private var _status = StatusReport()
     private var _limits = MachineLimits()
     private var _limitsValid = false                     // tn/tm parsed from the machine
+    private var _reportedHardware: HardwareVersion?      // from the board's switch inputs
     private var _firmwareVersion: Double = 0
     private var _identityConfirmed = false   // valid fb seen before mutating init
     private var _initFailed = false
@@ -66,6 +67,11 @@ public final class MachineController: @unchecked Sendable {
     public var status: StatusReport { lock.withLock { _status } }
     public var limits: MachineLimits { lock.withLock { _limits } }
     public var limitsValid: Bool { lock.withLock { _limitsValid } }
+    /// Until an ARM board identifies itself it is treated as a V2, which has
+    /// the lower spindle limit.
+    public var hardware: HardwareVersion {
+        machine.type == .avrFTDI ? .v1 : lock.withLock { _reportedHardware } ?? .v2
+    }
     public var firmwareVersion: Double { lock.withLock { _firmwareVersion } }
     public var safetyTelemetrySeen: Bool { lock.withLock { _safetyTelemetrySeen } }
     private var estopWasActive = false
@@ -233,6 +239,7 @@ public final class MachineController: @unchecked Sendable {
         _flags = MachineFlags()
         _status = StatusReport()
         _limitsValid = false
+        _reportedHardware = nil
         pendingInitLines = 0
         _identityConfirmed = false
         _initFailed = false
@@ -990,6 +997,9 @@ public final class MachineController: @unchecked Sendable {
                 // Phase 2: now safe to send the mutating configuration cascade
                 DispatchQueue.global().async { [weak self] in self?.runConfigurationCascade() }
             }
+        }
+        if machine.type != .avrFTDI, let ss = J.object(r, "ss"), let reported = HardwareVersion(switchStates: ss) {
+            lock.withLock { _reportedHardware = reported }
         }
         // axis config → soft _limits (g2core: "tn" travel-min / "tm" travel-max)
         readAxisConfig(r, axisKey: "x")
@@ -1854,13 +1864,7 @@ public final class MachineController: @unchecked Sendable {
     }
 
     /// Spindle (§6.1) — gated on the full safety state and RPM-capped per machine.
-    public var maxRPM: Int {
-        switch machine.type {
-        case .avrFTDI: return 12000
-        case .armOpenMoko: return 16500
-        case .armAtmel: return 28000
-        }
-    }
+    public var maxRPM: Int { hardware.maxRPM }
 
     public func spindleOn(rpm: Int) throws {
         // Round 7 P0-2: the FULL safety gate is mandatory before a spindle —

@@ -47,7 +47,7 @@ Targets:
 ## Hardware verification
 
 ```bash
-swift run othermill-cli list                 # discover (VID 1D50:606D / 0403:+FT230X / 03EB:6124)
+swift run othermill-cli list                 # discover (VID 1D50:606D / 0403:+FT230X)
 swift run othermill-cli status --wait 15     # connect + MachineInit + live sr + interlock state
 swift run othermill-cli jog --axis z --delta 1   # single-step jog (homed + cover closed only)
 swift run othermill-cli probe                # guided G38.2 Z probe

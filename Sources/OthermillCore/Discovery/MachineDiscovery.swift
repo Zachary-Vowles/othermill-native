@@ -8,10 +8,13 @@ import IOKit.serial
 public enum TinyGType: Int, Sendable, CaseIterable {
     case avrFTDI = 1     // 0403:* + "/FT230X" in registry path
     case armOpenMoko = 2 // 1D50:606D composite (control + data interfaces)
-    case armAtmel = 3    // 03EB:6124
+    case armAtmel = 3    // 03EB:6124 — the chip's bootloader, not a running mill
 
     public var arch: MachineArch { self == .avrFTDI ? .avr : .arm }
     public var label: String { self == .avrFTDI ? "AVR" : "ARM" }
+    /// False for a mill waiting for a firmware update: it speaks the SAM-BA
+    /// bootloader protocol, so it must never be sent G-code or settings.
+    public var runsMillFirmware: Bool { self != .armAtmel }
 }
 
 /// One discovered serial-capable USB interface.
@@ -166,6 +169,14 @@ public enum MachineDiscovery {
                               serialNumber: serial, productName: productName, locationID: location)
     }
 
+    /// True when an ARM mill is waiting for a firmware update. An Arduino Due
+    /// in the same state looks identical.
+    public static func millInUpdateMode() -> Bool {
+        ports().contains {
+            tinyGType(vid: $0.vendorID, pid: $0.productID, registryPath: $0.registryPath) == .armAtmel
+        }
+    }
+
     /// Groups ports into complete machines (§1.2).
     public static func machines() -> [DiscoveredMachine] {
         struct Bucket {
@@ -178,7 +189,8 @@ public enum MachineDiscovery {
         var byKey: [String: Bucket] = [:]
         for port in ports() {
             guard let type = tinyGType(vid: port.vendorID, pid: port.productID,
-                                       registryPath: port.registryPath) else { continue }
+                                       registryPath: port.registryPath),
+                  type.runsMillFirmware else { continue }
             // Group by the physical USB device: locationID (+ serial) is shared
             // by all interfaces of a composite device (review P0 discovery fix).
             let key = "\(type.rawValue)-\(port.locationID)-\(port.serialNumber)"

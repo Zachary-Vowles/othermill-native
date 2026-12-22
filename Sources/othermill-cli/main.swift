@@ -25,7 +25,10 @@ func usage() {
 func findMachine() throws -> DiscoveredMachine {
     let machines = MachineDiscovery.machines()
     guard let m = machines.first else {
-        FileHandle.standardError.write("no Othermill machine found (VID 1D50:606D / 0403:FT230X / 03EB:6124)\n".data(using: .utf8)!)
+        let message = MachineDiscovery.millInUpdateMode()
+            ? "a mill is connected, but it is in firmware update mode. Turn it off and on, or finish the update with the vendor software.\n"
+            : "no Othermill machine found (VID 1D50:606D / 0403:FT230X)\n"
+        FileHandle.standardError.write(message.data(using: .utf8)!)
         throw CoreError.notFound
     }
     for m in machines {

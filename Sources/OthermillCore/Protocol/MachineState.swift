@@ -40,6 +40,36 @@ public enum CombinedState: Int, Sendable {
                                 self == .cycle || self == .homing || self == .jog }
 }
 
+/// Which mill this is. USB can't tell a V2 from a Pro: every ARM mill uses the
+/// same IDs. The boards differ in how switch inputs 6 and 7 are wired.
+public enum HardwareVersion: Sendable {
+    case v1, v2, pro, bantam
+
+    /// From the reply to `{"ss":null}`; nil unless both inputs read 0 or 1.
+    public init?(switchStates ss: [String: Any]) {
+        guard let six = J.int(ss, "6", in: 0...1), let seven = J.int(ss, "7", in: 0...1) else { return nil }
+        if six == 1 { self = .bantam } else { self = seven == 0 ? .v2 : .pro }
+    }
+
+    /// The `millVersion` to look up in the tool library. It has no entries for
+    /// the Bantam mill, whose firmware has the same spindle range as the Pro's.
+    public var toolLibraryVersion: String {
+        switch self {
+        case .v1: return "V1"
+        case .v2: return "V2"
+        case .pro, .bantam: return "Pro"
+        }
+    }
+
+    public var maxRPM: Int {
+        switch self {
+        case .v1: return 12000
+        case .v2: return 16500
+        case .pro, .bantam: return 28000
+        }
+    }
+}
+
 /// Machine connection state flags — mirrors `OMachineState` [BIN].
 public struct MachineFlags: Sendable, Equatable {
     public var connected = false

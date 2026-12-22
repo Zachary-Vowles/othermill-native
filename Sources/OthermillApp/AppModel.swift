@@ -108,6 +108,9 @@ final class AppModel: ObservableObject {
     func refreshMachines() {
         machines = MachineDiscovery.machines()
         if selectedMachine == nil { selectedMachine = machines.first }
+        if machines.isEmpty, MachineDiscovery.millInUpdateMode() {
+            appendLog("a mill is connected, but it is in firmware update mode. Turn it off and on, or finish the update with the vendor software.", received: false)
+        }
     }
 
     func connect() {
@@ -525,11 +528,7 @@ final class AppModel: ObservableObject {
     }
 
     var spindleRange: ClosedRange<Double> {
-        switch selectedMachine?.type {
-        case .avrFTDI: return 5000 ... 12000
-        case .armAtmel: return 5000 ... 28000
-        default: return 5000 ... 16500
-        }
+        5000 ... Double(maxRPM)
     }
 
     func startStream() {
@@ -786,7 +785,7 @@ final class AppModel: ObservableObject {
     }
 
     private var currentMillVersion: String {
-        selectedMachine?.type == .avrFTDI ? "V1" : (selectedMachine?.type == .armAtmel ? "Pro" : "V2")
+        controller?.hardware.toolLibraryVersion ?? (selectedMachine?.type == .avrFTDI ? "V1" : "V2")
     }
 
     /// Live work-origin offset — derived from `mpos − pos` (always present in

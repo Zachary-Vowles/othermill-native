@@ -22,6 +22,8 @@ final class FakeMill: @unchecked Sendable {
     var stat = 3, home = 0, safe = 0, spc = 0, momo = 4
     /// cm_hard_alarm: the main loop stops before status reports and commands.
     var shutdown = false
+    /// Switch inputs 6 and 7, which tell the ARM boards apart.
+    var switches = ["6": 0, "7": 0]
     /// cm.waiting_for_gcode_resume: set by `%`, cleared by M2/M30.
     var waitingForProgramEnd = false
     var moveSeconds = 1.0
@@ -119,6 +121,7 @@ final class FakeMill: @unchecked Sendable {
             case #"{"y":null}"#: respond(#"{"y":{"tn":0,"tm":119.1}}"#, 0, length)
             case #"{"z":null}"#: respond(#"{"z":{"tn":-60.1,"tm":0}}"#, 0, length)
             case #"{"clear":null}"#: if stat == 2 { stat = 3 }; respond("{}", 0, length)
+            case #"{"ss":null}"#: respond("{\"ss\":\(json(switches))}", 0, length)
             default: respond("{}", 0, length)
             }
             return
