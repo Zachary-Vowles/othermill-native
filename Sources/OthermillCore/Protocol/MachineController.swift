@@ -73,7 +73,26 @@ public final class MachineController: @unchecked Sendable {
     /// clear-alarm, forced-sleep halt) — sr.home == 1 from firmware state
     /// that predates the event must NOT re-arm motion; only a fresh
     /// two-edge homing cycle clears it.
-    private var _requireRehome = false
+    private var _requireRehome = false {
+        didSet { Self.setRehomeRequired(_requireRehome, for: rehomeKey) }
+    }
+    /// Machines still waiting for a homing cycle, kept across reconnects: the
+    /// firmware goes on reporting home == 1 after an alarm or a halt, so a new
+    /// session cannot tell from the mill that its position is untrusted.
+    private static let rehomeStoreLock = NSLock()
+    private static var rehomeRequired: Set<String> = []
+    private var rehomeKey: String {
+        machine.serialNumber.isEmpty ? machine.deviceKey
+                                     : "\(machine.type.rawValue):\(machine.serialNumber)"
+    }
+    private static func setRehomeRequired(_ required: Bool, for key: String) {
+        rehomeStoreLock.withLock {
+            if required { rehomeRequired.insert(key) } else { rehomeRequired.remove(key) }
+        }
+    }
+    private static func isRehomeRequired(_ key: String) -> Bool {
+        rehomeStoreLock.withLock { rehomeRequired.contains(key) }
+    }
     private var seenLimitAxes: Set<String> = []
     /// Round 9 P0-2: bumped ONLY when a real {"qr":N} frame arrives. The
     /// halt planner-empty check requires a FRESH qr (epoch advance) —
@@ -240,7 +259,8 @@ public final class MachineController: @unchecked Sendable {
         initPhase = .idle
         seenLimitAxes.removeAll()
         lock.unlock()
-        lock.withLock { _requireRehome = false }   // Round 12 P1-2: fresh session
+        // A reconnect does not make an untrusted position trustworthy again.
+        lock.withLock { _requireRehome = Self.isRehomeRequired(rehomeKey) }
         updateFlags { $0.connected = true }
         log("Opening connection to \(machine.type.label) device", received: false)
         if machine.type == .avrFTDI {
@@ -1196,11 +1216,25 @@ public final class MachineController: @unchecked Sendable {
                 clearHomingTracking()
                 releaseOperation()
                 log("homing aborted (\(snapshot.stat)) — clear the alarm and re-home", received: false)
-            } else if started, homedNow, !snapshot.stat.isMoving, snapshot.stat != .homing {
-                clearHomingTracking()
-                releaseOperation()
-                lock.withLock { _requireRehome = false }   // Round 12 P1-2: fresh homing cycle
-                fireOnce("homed")
+            } else if started, (snapshot.raw["home"] ?? 0) != 0,
+                      !snapshot.stat.isMoving, snapshot.stat != .homing {
+                // Judge completion by the mill's own `home` value: `homedNow`
+                // is held false by the latch that this cycle is here to clear.
+                // One critical section, so a halt that has already ended the
+                // cycle keeps its latch.
+                let completed = lock.withLock { () -> MachineFlags? in
+                    guard homingInProgress else { return nil }
+                    homingInProgress = false
+                    sawHomingStart = false
+                    _requireRehome = false
+                    _flags.homed = true
+                    return _flags
+                }
+                if let completed {
+                    releaseOperation()
+                    onFlagsChanged?(completed)
+                    fireOnce("homed")
+                }
             }
         } else if homedNow && !oldFlags.homed {
             fireOnce("homed")
@@ -1232,9 +1266,6 @@ public final class MachineController: @unchecked Sendable {
             if open && !oldFlags.interlock { safetyTrip = true }
         }
         if statAlarmTrip { safetyTrip = true }   // Round 11 P1-5: alarm stat = safety trip
-        if safetyTrip {
-            lock.withLock { _requireRehome = true }   // Round 12 P1-2
-        }
         if sr["safe"] != nil, let safe = J.number(sr, "safe"),
            let bits = Int(exactly: safe.rounded(.towardZero)) {
             let open = (bits & 0x1) != 0          // interlock OPEN
@@ -1250,6 +1281,7 @@ public final class MachineController: @unchecked Sendable {
         if safetyTrip {
             // an interlock break / ESC fault ALWAYS clears homed (§7.3); the
             // halt sequence only runs when a job/jog/probe/home is active
+            lock.withLock { _requireRehome = true }   // after EVERY trip source, `safe` included
             updateFlags { $0.homed = false }
             if jobActive {
                 cancel(retractZ: false, reason: .safetyStop)
@@ -1630,6 +1662,8 @@ public final class MachineController: @unchecked Sendable {
         if machine.type == .avrFTDI { sendInit("rx") }
         // 4. a tripped machine must be re-homed before further motion (§7.3)
         if safetyStop {
+            // latched: the halt's own final status request reports home == 1
+            lock.withLock { _requireRehome = true }
             updateFlags { $0.homed = false }
         }
     }
