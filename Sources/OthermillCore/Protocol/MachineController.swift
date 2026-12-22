@@ -1884,6 +1884,13 @@ public final class MachineController: @unchecked Sendable {
     public func spindleOff() {
         // Out-of-band raw M5 — a spindle stop must never queue behind flow
         // control (issue 21). sendLineRaw keeps the RX-window accounting exact.
+        // While a job is cutting, M5 alone would leave the moves running and
+        // drag a stopped tool through the stock, so end the job as well.
+        let jobRunning = lock.withLock { streaming || pendingStreamCompletion != nil }
+        guard !jobRunning else {
+            cancel(retractZ: true, reason: .operatorStop)
+            return
+        }
         sendLineRaw("M5\n")
     }
 

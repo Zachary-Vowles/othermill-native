@@ -475,7 +475,7 @@ struct ContentView: View {
                     }
                     Spacer()
                     Button(action: model.spindleToggle) {
-                        Label(model.spindleRunning ? "Stop Spindle" : "Start Spindle",
+                        Label(model.spindleRunning ? (model.streaming ? "Stop Job & Spindle" : "Stop Spindle") : "Start Spindle",
                               systemImage: model.spindleRunning ? "stop.fill" : "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
