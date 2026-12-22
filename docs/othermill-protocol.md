@@ -18,11 +18,22 @@ The app recognizes three machine/firmware combinations (`OMachineInfo::tinyGType
 
 | tinyGType | Machine | MCU / firmware | USB device | Host log label |
 |---|---|---|---|---|
-| 1 | Original Othermill (V1) | AVR, TinyG classic fork (`v2.bin` for AVR [INFER — `:/firmware` images; "AVR" label at connect]) | FTDI FT230X USB-UART | "AVR" |
-| 2 | Othermill / Othermill Pro, g2-based | ARM (ATSAM3X8E), g2core fork (`v2.bin`) | Composite USB CDC, OpenMoko VID | "ARM" |
-| 3 | Othermill Pro (SAM3X native USB) | ARM (ATSAM3X8E), g2core fork (`pro.bin`) | Atmel native USB CDC | "ARM" |
+| 1 | Original Othermill (V1) | AVR, TinyG classic fork (the app has no firmware image for it) | FTDI FT230X USB-UART | "AVR" |
+| 2 | Othermill V2, Othermill Pro, Bantam PCB mill | ARM (ATSAM3X8C [FW `Makefile`]), g2 fork (`v2.bin`, `pro.bin` or `Bantam_esc.bin`) | Composite USB CDC, OpenMoko VID | "ARM" |
+| 3 | **Not a running mill**: any type-2 board waiting for a firmware update | SAM-BA bootloader | Atmel native USB CDC | "ARM" |
 
 The mustache templates embedded in the app branch on a `g2` boolean that is set to `type == 2` **only** (`OTinyG::machineInit` [BIN]). Type 1 and type 3 take the `{{^g2}}` (TinyG-classic-style) branch.
+
+The app never connects to type 3: `OOthermill::onMachineDiscovered` returns early, and only the firmware flasher uses it [BIN].
+
+**Telling the ARM mills apart** [BIN `OOthermill`]: they share one USB ID, so the app reads switch inputs 6 and 7 from the `{"ss":null}` reply.
+
+| `ss` 6 | `ss` 7 | Version |
+|---|---|---|
+| not 1 | 0 | V2 |
+| not 1 | not 0 | Pro |
+| 1 | not 0 | Bantam |
+| 1 | 0 | Bantam (`Bantam_esc`) |
 
 ### 1.1 USB VID/PID match table (exact)
 
@@ -32,7 +43,7 @@ From the static initializer `___cxx_global_var_init.1` [BIN] and `OSupportedMach
 |---|-----|-----|------|-------|
 | 0 | `0x1D50` (OpenMoko, Inc.) | `0x606D` | 2 | "TinyG v2" composite CDC device (control + data interfaces) |
 | 1 | `0x0403` (FTDI) | **any (0 = wildcard)** | 1 | FT230X USB-UART; port must also contain the string `/FT230X` in its IORegistry path |
-| 2 | `0x03EB` (Atmel) | `0x6124` | 3 | Atmel SAM3X native USB CDC ("Arduino Due"-class) |
+| 2 | `0x03EB` (Atmel) | `0x6124` | 3 | SAM-BA bootloader of the SAM3X; an Arduino Due in the same state looks identical |
 
 Matching rule (`OSupportedMachine::matches` [BIN]):
 ```
@@ -244,7 +255,7 @@ Interpretation:
 ```
 (`{"jid":null}` — job-ID readback, Bantam fork.)
 
-Firmware version comes from every response footer/body: `{"sys":{"fb":<double>}}` → `firmwareVersion` (e.g. `100.19`) [BIN `OTinyG::processSysResponse`].
+Firmware version comes from `{"sys":{"fb":<double>}}` → `firmwareVersion`. App 1.2.3 installs build `72.73` on every ARM mill; app 2.x installs `101.06` [BIN `OTinyG::processSysResponse`].
 
 ### 4.5 Job pipeline (`OTinyG::getNextLine` [BIN])
 
@@ -262,7 +273,9 @@ M5
 G53 G0 Z0
 {{/retractZ}}
 ```
-i.e. spindle off, then rapid Z to machine top (config-gated), after flushing the queue and feeding hold.
+i.e. spindle off, then rapid Z to machine top (only if homed), after flushing the queue and feeding hold.
+
+The flush itself is `!%~`, and one second later `finishFlush` sends `M30` and `{"sr":""}` [BIN]. The `M30` matters: after `%` the ARM firmware ignores G-code until it reads `M2` or `M30` [FW `_wait_for_gcode_resume`].
 
 ---
 
@@ -283,7 +296,7 @@ For each `{"sr":{...}}` object:
    - bit 0 (`& 1`) → interlock closed
    - bit 1 (`& 2`) → **ESC rebooting** (spindle motor controller restarting)
 4. `estp` (int) / `estpc` → `processEstop` (§7).
-5. `{"prb":{...}}` in any line → probe result. **`prb.e != 0` = probe SUCCEEDED (contact made); `e == 0` = no contact** (boolean polarity, per firmware `cycle_probing.cpp`). Coordinates: g2core nests them under `prb.c`; TinyG classic reports them flat. On V1 the app skips the slow second probe to avoid a dual-probe race.
+5. `{"prb":{...}}` in any line → probe result. **`prb.e != 0` = probe SUCCEEDED (contact made); `e == 0` = no contact** (boolean polarity, per firmware `cycle_probing.cpp`). Coordinates: g2core nests them under `prb.c`; TinyG classic reports them flat. On V1 a successful probe is followed by a slow second one (§6.4).
 
 ### 5.3 Buffer flow control (`OTinyGWriter` [BIN])
 
@@ -295,19 +308,21 @@ The writer maintains:
 - `motionState` (from `OTinyGState`, 0 = stopped, 2 = feedhold),
 - a kill-flag armed by `%`-containing lines: `sendLine` detects `%` in a line → `flushData()` + `clearFlowControlState()` + flag + `finishFlush()` after 1 s (`%` = program/flush boundary marker).
 
-**Per line-type admission (`canSend(line, type)`)** — line types observed: 1 = gcode/config line, 2 = comment-only line (send immediately, no admission control, `didWriteLine` then drop), 3 = motion line, 4 = init/status request (`{"sr":""}` etc.), 5 = feedhold/resume raw (`!\n`, `~\n` — always admitted):
+**Per line-type admission (`canSend(line, type)`)** — line types observed: 1 = any G-code line, moves included, 2 = comment-only line (send immediately, no admission control, `didWriteLine` then drop), 3 = message line, `(MSG@…)` or `(MSG,…)`, 4 = init/status request (`{"sr":""}` etc.), 5 = feedhold/resume raw (`!\n`, `~\n` — always admitted):
 
 | condition | result |
 |---|---|
 | empty line | don't send (-5) |
 | type 2 | write immediately, pop (bypasses flow control) |
-| type 3 (motion) and (`motionState != 0` ∨ `pendingBytes > 0` ∨ `lineCredits < 28`) | wait (-7) |
+| type 3 (message) and (`motionState != 0` ∨ `pendingBytes > 0` ∨ `lineCredits < 28`) | wait (-7) |
 | type 1 and `lineCredits < 5` | wait (-3) |
 | type 1/2 while `motionState == 2` (feedhold) | wait (-4) |
 | `state ∈ {3,4}` (awaiting init response) and `pendingBytes > 0` | wait (-1) |
 | type 1 (AVR) **and** `charWindow < 255` **and** `charWindow − len(line) < 52` | wait (-2) — keep ≥52 chars of the 255-char RX buffer free |
 | (AVR ∨ `pendingBytes < 1001`) ∧ kill-flag clear | **send** |
 | otherwise | wait (-1) |
+
+**End of a job** [BIN `OTinyG::onMark`]: a job's last line is `(MSG@mark:<token>)`. Being type 3, it is sent only once motion has stopped and everything before it was answered. The firmware repeats the text in its response, `{"r":{"msg":"@mark:<token>"},"f":[…]}` [FW `cm_message`], and the app then marks that job finished. This needs JSON verbosity 2 or above; the firmware default is 3. `(MSG,<text>)` lines are shown to the operator.
 
 **Response accounting (`processResponseFlags(f[])`)**:
 - `f[0] != 1` → warning (protocol mismatch).
@@ -318,8 +333,8 @@ The writer maintains:
 - `state` → returned `f[1]` value; `clearFlowControlState()` resets `lineCredits = 28`, `pendingBytes = 0`, `state = 0`.
 
 **Practical controller rule (clean-room)** [INFER distilled from BIN+FW]:
-- G-code lines: stream while the machine has processed previous lines (AVR: keep ≥52 bytes of the 255-byte buffer free, counting each processed line as `len+1` freed; ARM: ≤1001 lines outstanding, ≤28-motion-line look-ahead credit, ≥5 credit minimum).
-- Requests (`{"sr":""}`, `{"qr":""}`, …) and motion lines wait for `qr`/footer completion of prior init traffic.
+- G-code lines: stream while the machine has processed previous lines (AVR: keep ≥52 bytes of the 255-byte buffer free, counting each processed line as `len+1` freed; ARM: ≤1000 bytes outstanding, ≥5 planner credits).
+- Requests (`{"sr":""}`, `{"qr":""}`, …) wait for `qr`/footer completion of prior init traffic.
 - Never send motion while a feedhold is active; `!\n` enters hold, `~\n` resumes, and motion-state (`mots`) gates admission.
 
 ### 5.4 Queue reports (`qr`/`qi`/`qo`) [FW]
@@ -339,7 +354,7 @@ The writer maintains:
 - Job G-code: `M3 S<rpm>` generated by the geometry layer — exact format `M3 S%.0f\n` (`omc::GCodeFormatter::m3` [BIN]).
 - Spindle stop / cancel: `M5` (PostCancel.nc) and job endings; homing leaves the spindle at `S1200` (safety speed, see §6.2).
 - No continuous spindle-speed override command was observed; speed changes are emitted as new `S` words on `M3` lines. `spc` in the extended `sr` profile reports spindle state/speed (Bantam fork) [INFER — field present in the sr profile; exact firmware semantics are fork-private].
-- RPM limits per machine generation are in the embedded tool/material libraries (`millVersion`: V1 → `spindle_speed` ≤ 12000; V2/Pro → ≤ 16500) — see `extracted-resources/embedded/settings/default-tools.json`.
+- RPM limits per machine generation are in the embedded tool/material libraries (`millVersion`: V1 → `spindle_speed` ≤ 12000; V2 → ≤ 16500; Pro → ≤ 27500) — see `extracted-resources/embedded/settings/default-tools.json`.
 
 ### 6.2 Homing (`ORapidStateMachine` [RES])
 
@@ -353,6 +368,8 @@ S1200
 M00
 ```
 with `xmax = posLimits.max.x + 1`, `ymax = posLimits.max.y + 1`, `zmin = posLimits.min.z − 1`.
+
+`posLimits` are fixed in the app, not read from the mill [BIN `defaultPosLimits`]: V1 is X 0…138, Y 0…115, Z −65.5…0; every other version is X 0…146, Y 0…119.5, Z −60.5…0. The V1 firmware source allows Z down to −70 [FW].
 
 - `M30` — program end/reset of modal state.
 - `G28.3 X… Y… Z…` — "set absolute origin": forces the current position to the given (out-of-range) coordinates so the subsequent switch-seek runs from beyond the soft limits [FW: `cm_set_absolute_origin`].
@@ -393,8 +410,8 @@ G10 L2 P{{coord}} X{{x}} Y{{y}} Z{{z}}
   G91 G0 {{axis}}{{retract}}
   {{/retract}}
   ```
-  i.e. for V1 machines: retract, then re-probe slowly at F20; finally retract. The probe result is read from `{"prb":{"e":<err>,"c":{...coordinates...}}}` and `sr.prbe` (probe error state).
-- **Tool-settling probe** (Z-axis tool height, `OToolChangeStateMachine` [RES/QML]) uses the same `G38.2` template path (`Mill.setTool(_newTool, probeCycle.coordinates.z)` — the probed Z becomes the tool offset written to G55-C).
+  i.e. on a V1, when the first probe made contact: retract 0.8 mm, then re-probe at F20, and report the second result [BIN `OProbeCycle::finishProbe`]. The probe result is read from `{"prb":{"e":<err>,"c":{...coordinates...}}}` and `sr.prbe` (probe error state).
+- **Tool-settling probe** (Z-axis tool height, `OToolChangeStateMachine` [RES/QML]) uses the same `G38.2` template path (`Mill.setTool(_newTool, probeCycle.coordinates.z)` — the probed Z becomes the tool offset written to G55-C). On a V1 the app adds 0.13 mm to it first [BIN `OOthermill::setTool`].
 - Firmware probe semantics [FW]: `G38.2` → `cm_straight_probe`; probing state in `sr` via `prbe`; error 141-class restrictions (no inverse-time mode, no rotary axes).
 
 ### 6.5 Jogging — RESOLVED (was §10.5)
@@ -413,7 +430,7 @@ All from the Bantam `g2_legacy` fork config table [FW `config_app.cpp`]:
 
 | Key | Meaning |
 |---|---|
-| `{"ss":null}` → `{"ss0":b,"ss1":b,"ss2":b,"ss3":b}` | **raw switch states** for switch pairs 0–3 (`read_switch(pair, position)`, 0/1); `ss<n>` = pair n min/max |
+| `{"ss":null}` → `{"ss":{"0":b,…,"7":b}}` | **raw switch states** (`read_switch(n/2, n&1)`): 0/1 = X min/max, 2/3 = Y, 4/5 = Z, 6/7 = A. Inputs 6 and 7 identify the board (§1) |
 | `{"fxa":null}` → `{"fxast":…,"fxa1x":…,"fxa1y":…,"fxa2x":…,…}` | **fixture A cache**: `fxast` = fixture state (u8), `fxa1..4 x/y` = four fixture corner coordinates (the PCB bracket corners) |
 | `{"estp":<int>}` (SET) / `{"estpc":""}` (GET) | both invoke `cm_ack_estop` (clears `ESTOP_UNACKED`) |
 | `{"safe":…}` | 2-bit interlock/ESC summary (§7.3) |
@@ -459,13 +476,13 @@ Legacy `ilck` field: `setInterlock(ilck != 0)` — same *warning* polarity (nonz
 
 Firmware-reported combos [FW-embedded strings]: "Interlock Circuit Closed/ESC nominal", "Interlock Circuit Broken/ESC nominal", "Interlock Circuit Closed/ESC rebooting", "Interlock Circuit Broken/ESC rebooting".
 
-Observed behavior [BIN+RES]: opening the cover while cutting breaks the interlock → the machine trips the e-stop path above (job flushed, spindle stopped via the e-stop reset flow); on the Pro, the spindle ESC simultaneously goes offline/reboots (`escRebooting`), and the UI stays in a "rebooting" overlay until `safe` reports nominal again. **A clean-room controller must: stop motion immediately, mark the job aborted (not resumable across an interlock break), and require re-initialization before any further motion.**
+Opening the cover while the spindle is on makes the **firmware** request a feedhold [FW `_interlock_estop_handler`]. The app then shows the job as paused, and it can be resumed with `~` once the cover is shut and the ESC is ready [RES]. It does not flush the job, and the e-stop path is not involved. **This project is deliberately stricter: it aborts the job and requires homing again before any further motion.**
 
 ### 7.4 Secondary channel / ESC firmware
 
 - Type-2 machines expose a **data port** (USB interface 1) in addition to the control port; `OMachineInfo` tracks both and discovery completes only when both are present [BIN].
-- The app embeds three firmware images: `:/firmware/v2.bin` (ARM g2core, 163,408 B), `:/firmware/pro.bin` (ARM g2core Pro build, 163,408 B), `:/firmware/Bantam_esc.bin` (ESC firmware, 164,788 B) — all ATSAM3X8E ARM images (vector table: initial SP `0x20088000`, reset thumb vectors in flash) [BIN/RES].
-- Flashing (`OFirmwareFlasherEngine::startFlash`) [BIN]: validates `bestVersionGuess()` against `OFirmwareInfo::isSupported`, constructs `OFirmwareFlasher(machineInfo, file)`, page-based flashing with `currentPage/totalPages` progress, `pageWritten/success/failed/finished(result)` signals. Entry: `rebootToBootloader()` = **1200-baud touch** (§2), then SAM-BA monitor exchange (SAM-BA strings "chipId=%#08x", "Connected at 115200 baud", ATSAM3 family names embedded [BIN]). The ESC image is flashed through the machine's data path [INFER — data-port role].
+- The app embeds three firmware images: `:/firmware/v2.bin` (ARM g2core, 163,408 B), `:/firmware/pro.bin` (ARM g2core Pro build, 163,408 B), `:/firmware/Bantam_esc.bin` (main-board firmware for the `Bantam_esc` version, 164,788 B; not firmware for the ESC itself) — all SAM3X images (vector table: initial SP `0x20088000`, reset thumb vectors in flash) [BIN/RES].
+- Flashing (`OFirmwareFlasherEngine::startFlash`) [BIN]: validates `bestVersionGuess()` against `OFirmwareInfo::isSupported`, constructs `OFirmwareFlasher(machineInfo, file)`, page-based flashing with `currentPage/totalPages` progress, `pageWritten/success/failed/finished(result)` signals. Entry: `rebootToBootloader()` = **1200-baud touch** (§2), then SAM-BA monitor exchange (SAM-BA strings "chipId=%#08x", "Connected at 115200 baud", ATSAM3 family names embedded [BIN]). The flasher picks the image by reading two identification pins (PA14, PA15) through SAM-BA.
 - Boot-loader status: `STAT_ENTERING_BOOT_LOADER (16)` is emitted by the boot loader itself, not TinyG [FW].
 
 ---
@@ -535,11 +552,20 @@ All under `./extracted-resources/`:
 - `machine-stl/` — machine model STLs (frame, carriages, spoilboard, e-stop).
 - `embedded-manifest.json` — offset/size/provenance of every embedded payload.
 
+## 9a. Vendor app behaviour not to copy [BIN]
+
+- A G-code error in a response is logged and the job carries on.
+- `{"er":…}` exception reports are never read, although a hard alarm sends nothing else.
+- When a write gets no answer for 1.5 s, `pendingBytes` is reset to 0 and sending continues.
+- With no job running, any `stat` below 5 counts as idle, including 2 (alarm).
+- A probe result of exactly Z = 0 counts as a failed probe.
+- On an e-stop the app sends no `M5`; it relies on the firmware.
+
 ## 10. Known unknowns / follow-ups for the native controller
 
 *(Resolved 2026-12-21 — jog keys, `ss`/`fxa`/`jid`, `estp`/`safe` bits, line endings; see §6.5, §6.6, §7.2, §7.3.)*
 
-1. **Data-port traffic on type-2 machines** — the app collects it and the flasher engine binds to machine info; ESC flashing specifics live in `OFirmwareFlasher` (SAM-BA monitor protocol) and were not fully decompiled. *(Out of scope for v1 — flashing excluded for hardware safety.)*
-2. **`lineCredits` exact restore path** — motion lines require all 28 credits free; footers/`qr` restore them. A conservative clean-room model (consume 1 credit per motion line, restore on processed footer, capped 28) reproduces the observed admission behavior.
+1. **Data-port traffic on type-2 machines** — the app collects it and the flasher engine binds to machine info. *(Out of scope for v1 — flashing excluded for hardware safety.)*
+2. **`lineCredits`** — resolved: only `qr` reports set them. The 28-credit rule applies to message lines (§5.3), not to moves.
 3. **`{"mt":600}`** — written unconditionally at init; on stock g2core `mt` is the motor power timeout (seconds). Value 600 is unusually long; verify against a live machine before relying on it.
 4. **`restoreDefaultSettings()`** — invoked on an explicit "restore defaults" user action only; not needed for v1.
