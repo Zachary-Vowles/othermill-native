@@ -674,10 +674,11 @@ final class AppModel: ObservableObject {
             "--output-dir", runDir,
             "--metric", "--metricoutput",   // boolean flags (no path argument!)
             "--nog81", "--nog64",
-            "--mill-diameter", String(format: "%.4f", currentMillDiameter),
+            "--mill-diameters", String(format: "%.4f", currentMillDiameter),
             "--offset", "0.15",
             "--zwork", "-0.05",
             "--zsafe", "2.0",
+            "--zchange", "2.0",             // required for milling as well as drilling
             "--isolation-width", "0.25",
             "--mill-feed", String(Int(currentXYFeed)),
             "--mill-speed", String(Int(currentSpindleSpeed))
@@ -688,10 +689,8 @@ final class AppModel: ObservableObject {
             case "back": args += ["--back", path]
             default: args += ["--drill", path, "--drill-feed", "120", "--drill-speed", "8000",
                               "--zdrill", String(format: "%.2f", -(currentDrillDepth + 0.2)),
-                              "--zchange", "2.0",
-                              // Round 9 P1-8: drill output with M6/T/M0 tool
-                              // changes is rejected wholesale by the
-                              // untrusted-file parser — suppress them.
+                              // T and M0 have no such option; PCB2GCodeOutput
+                              // removes them below.
                               "--nom6"]
             }
         }
@@ -742,6 +741,7 @@ final class AppModel: ObservableObject {
                 let out = String(data: collected, encoding: .utf8) ?? ""
                 proc.waitUntilExit()
                 let ok = proc.terminationStatus == 0
+                let unusable = ok ? Self.preparePCBFiles(in: runDir) : [:]
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.pcbRunning = false
@@ -766,13 +766,22 @@ final class AppModel: ObservableObject {
                             // necessarily the most relevant output.
                             let primary = produced.first { $0.hasSuffix("/front.ngc") } ?? produced.first!
                             let loadedName = (primary as NSString).lastPathComponent
-                            if (try? URL(fileURLWithPath: primary).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
+                            if unusable[loadedName] == nil,
+                               (try? URL(fileURLWithPath: primary).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 < 50_000_000,
                                let text = try? String(contentsOfFile: primary, encoding: .utf8) {
                                 self.loadGCode(text: text, name: loadedName)
                             }
-                            self.pcbMessage = produced.count > 1
+                            let loaded = unusable[loadedName] == nil
+                            let summary = !loaded
+                                ? "Generated \(names), kept in \(runDir)"
+                                : produced.count > 1
                                 ? "Generated \(produced.count) G-code files: \(names)\nLoaded \(loadedName) — ALL are kept in \(runDir)"
                                 : "Generated \(loadedName) (loaded below; kept in \(runDir))"
+                            var notes = loaded ? ["Fit the right bit before you press Start."] : []
+                            for (name, reason) in unusable.sorted(by: { $0.key < $1.key }) {
+                                notes.append("\(name) can't be run: \(reason)")
+                            }
+                            self.pcbMessage = ([summary] + notes).joined(separator: "\n")
                         }
                     }
                 }
@@ -783,6 +792,30 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Rewrites each generated file so it can be run. Returns the ones that
+    /// can't be, by name, with the reason.
+    private nonisolated static func preparePCBFiles(in directory: String) -> [String: String] {
+        var unusable: [String: String] = [:]
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+        for name in names where name.hasSuffix(".ngc") {
+            let path = directory + "/" + name
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+                unusable[name] = "it could not be read"
+                continue
+            }
+            switch PCB2GCodeOutput.prepare(text) {
+            case .success(let prepared):
+                do { try prepared.write(toFile: path, atomically: true, encoding: .utf8) }
+                catch { unusable[name] = error.localizedDescription }
+            case .failure(.severalTools(let count)):
+                unusable[name] = "it needs \(count) different bits. Split the drill file by hole size."
+            case .failure(.pauseAfterCutting):
+                unusable[name] = "it pauses for a tool change part-way through."
+            }
+        }
+        return unusable
     }
 
     private var currentMillVersion: String {

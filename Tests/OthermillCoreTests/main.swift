@@ -26,6 +26,24 @@ func checkEqual<T: Equatable>(_ a: T, _ b: T, _ name: String) {
     }
 }
 
+print("== pcb2gcode output ==")
+do {
+    func tool(_ n: Int) -> String {
+        "G00 Z2.00000 (Retract to tool change height)\nT\(n)\nM5      (Spindle stop.)\nG04 P1.00000 (Wait for spindle to stop)\n(MSG, Change tool bit to mill diameter 0.2mm)\nM6      (Tool change.)\nM0      (Temporary machine stop.)\nM3 ( Spindle on clockwise. )\nG04 P1.00000\nG00 X1.00000 Y1.00000 ( rapid move to begin. )\nG01 Z-0.05000\nG01 X5.00000 Y5.00000\n"
+    }
+    let head = "( pcb2gcode )\nG94 ( Millimeters per minute feed rate. )\nG21 ( Units == Millimeters. )\nG91.1     (Incremental arc distance mode.)\nG90 ( Absolute coordinates. )\nG00 S9000 ( RPM spindle speed. )\nG01 F300.00000 ( Feedrate. )\n"
+    let tail = "G00 Z2.000 ( retract )\nM5 ( Spindle off. )\nG04 P1.000000\nM9 ( Coolant off. )\nM2 ( Program end. )\n"
+    check(!GCodeParser.parse(head + tool(0) + tail).rejected.isEmpty, "raw pcb2gcode output is refused by the parser")
+    if case .success(let text) = PCB2GCodeOutput.prepare(head + tool(0) + tail) {
+        let parsed = GCodeParser.parse(text)
+        check(parsed.rejected.isEmpty, "prepared single-tool output is accepted")
+        check(parsed.streamableLines.contains("G1 X5 Y5"), "prepared output keeps the cutting moves")
+        check(parsed.streamableLines.contains("M3") && parsed.streamableLines.contains("M5"), "prepared output keeps the spindle commands")
+    } else { check(false, "single-tool output can be prepared") }
+    checkEqual(PCB2GCodeOutput.prepare(head + tool(1) + tool(2) + tail), .failure(.severalTools(2)), "output for two bits is refused")
+    checkEqual(PCB2GCodeOutput.prepare(head + "G01 X1 Y1\nM0\nG01 X2 Y2\n" + tail), .failure(.pauseAfterCutting), "a pause after cutting is refused")
+}
+
 print("== Mustache templates ==")
 do {
     let t = try NCTemplates()
