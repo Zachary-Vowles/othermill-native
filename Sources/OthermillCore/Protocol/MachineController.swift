@@ -126,6 +126,11 @@ public final class MachineController: @unchecked Sendable {
     private var streamIdleWatchdog: DispatchWorkItem?
     /// One status request per job, once the mill has answered every line.
     private var tailStatusRequested = false
+    /// The `(MSG@mark:…)` token the current job is waiting to see again.
+    private var completionMark: String?
+    private var jobsMarked = 0
+    /// How long a finished job waits without any report before it fails.
+    public var reportSilenceLimit: TimeInterval = 45
     private var totalStreamLines = 0
     private var sentStreamLines = 0
     private var pumpScheduled = false
@@ -792,14 +797,16 @@ public final class MachineController: @unchecked Sendable {
         }
     }
 
-    /// Complete a finished stream only once the firmware reports idle.
-    /// The watchdog is a 45 s fallback (e.g. periodic reports disabled).
+    /// Complete a finished stream once the mill reports idle and then answers
+    /// an end-of-job marker, as the vendor app does. If the mill goes quiet
+    /// for 45 s first, the job fails: nobody knows whether it finished.
     /// MUST be called with `lock` NOT held (review P0-1).
     private func scheduleStreamIdleCompletion(_ finished: ((Result<Void, Error>) -> Void)?) {
         guard let finished else { return }
         lock.lock()
         pendingStreamCompletion = finished
         tailStatusRequested = false
+        completionMark = nil
         lock.unlock()
         armStreamIdleWatchdog()
         requestTailStatusIfAnswered()
@@ -818,11 +825,35 @@ public final class MachineController: @unchecked Sendable {
         if ask { requestSR() }
     }
 
-    /// (Re)arms the 45 s fallback. Every _status report received while the
-    /// planner is still draining pushes it out, so a slow-but-moving cut is
-    /// never reported complete and the sleep lock is never released mid-cut
-    /// (issue 9). It fires only after 45 s with NO _status reports at all
-    /// (i.e. periodic reporting is broken).
+    /// Sends `(MSG@mark:<token>)` once per job. The firmware repeats the text
+    /// in its response to that line.
+    private func sendCompletionMark() {
+        let token = lock.withLock { () -> String? in
+            guard pendingStreamCompletion != nil, completionMark == nil else { return nil }
+            jobsMarked += 1
+            completionMark = "job\(jobsMarked)"
+            return completionMark
+        }
+        if let token { writeLine("(MSG@mark:\(token))", type: .gcode) }
+    }
+
+    /// Completes the job when its marker comes back. A mill set to a JSON
+    /// verbosity below 2 answers the line without the text; that answer is
+    /// enough, because the marker is only sent after the mill reported idle.
+    private func completeIfMarkAnswered(message: String?) {
+        let done = lock.withLock { () -> Bool in
+            guard let token = completionMark, !_flags.alarmed else { return false }
+            return message == "@mark:\(token)" || flow.pendingBytes == 0
+        }
+        guard done, let finished = claimStreamIdleCompletion() else { return }
+        // Round 11 P1-3: async — this runs on othermill.serial.read.
+        DispatchQueue.global().async { finished(.success(())) }
+    }
+
+    /// (Re)arms the 45 s limit. Every _status report received while the
+    /// planner is still draining pushes it out, so a slow-but-moving cut never
+    /// trips it (issue 9). It fires only after 45 s with NO _status reports at
+    /// all, when the mill may still be cutting.
     private func armStreamIdleWatchdog() {
         lock.lock()
         guard pendingStreamCompletion != nil else { lock.unlock(); return }
@@ -837,13 +868,14 @@ public final class MachineController: @unchecked Sendable {
                 // thread, but completions must never run with controller
                 // internals in flight.
                 DispatchQueue.global().async {
-                    owned(tripped ? .failure(CoreError.safetyStop) : .success(()))
+                    owned(.failure(tripped ? CoreError.safetyStop : CoreError.unsupported(
+                        "the mill stopped reporting before the job was confirmed complete — check it")))
                 }
             }
         }
         streamIdleWatchdog = deadline
         lock.unlock()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: deadline)
+        DispatchQueue.global().asyncAfter(deadline: .now() + reportSilenceLimit, execute: deadline)
     }
 
     /// Claims (and cancels) the idle watchdog; returns the owned completion.
@@ -853,6 +885,7 @@ public final class MachineController: @unchecked Sendable {
         streamIdleWatchdog = nil
         let finished = pendingStreamCompletion
         pendingStreamCompletion = nil
+        completionMark = nil
         lock.unlock()
         wd?.cancel()
         return finished
@@ -939,6 +972,7 @@ public final class MachineController: @unchecked Sendable {
                 shouldPump = true
             }
             if processResponse(r, statusCode) { shouldPump = true }
+            if obj["f"] != nil { completeIfMarkAnswered(message: J.string(r, "msg")) }
         }
         if let settingsDone { DispatchQueue.global().async(execute: settingsDone) }
         if let sr = J.object(obj, "sr") {
@@ -1279,22 +1313,21 @@ public final class MachineController: @unchecked Sendable {
         if sr["estpc"] != nil {
             requestSR()
         }
-        // finished stream: complete only when the planner reports a
-        // non-moving, non-alarm state. Each report while still moving pushes
-        // the fallback timer out so a slow cut is never reported complete
-        // (issue 9).
+        // finished stream: ask for the end-of-job marker only when the planner
+        // reports a non-moving, non-alarm state. Each report while still
+        // moving pushes the 45 s limit out (issue 9).
         let hasIdleWatchdog = lock.withLock { streamIdleWatchdog != nil }
         if !wasStreaming, hasIdleWatchdog {
             // Unanswered lines may still start a move: this report is too old.
             let answered = lock.withLock { flow.pendingBytes == 0 }
             let bad = (snapshot.stat == .alarm || snapshot.stat == .shutdown)
-            if bad || (answered && !snapshot.stat.isMoving && snapshot.stat != .hold) {
+            if bad {
                 if let finished = claimStreamIdleCompletion() {
                     // Round 11 P1-3: async — this runs on othermill.serial.read.
-                    DispatchQueue.global().async {
-                        finished(bad ? .failure(CoreError.safetyStop) : .success(()))
-                    }
+                    DispatchQueue.global().async { finished(.failure(CoreError.safetyStop)) }
                 }
+            } else if answered && !snapshot.stat.isMoving && snapshot.stat != .hold {
+                sendCompletionMark()
             } else {
                 armStreamIdleWatchdog()
             }

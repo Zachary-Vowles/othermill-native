@@ -27,6 +27,11 @@ final class FakeMill: @unchecked Sendable {
     var moveSeconds = 1.0
     var executed: [String] = []
     var ignored: [String] = []
+    var messages: [String] = []
+    /// JV_MESSAGES or above: responses repeat the text of `(MSG…)` comments.
+    var echoesMessages = true
+    /// When false, `(MSG…)` lines get no response at all.
+    var answersMessages = true
 
     init() {
         var name = [CChar](repeating: 0, count: 256)
@@ -124,6 +129,12 @@ final class FakeMill: @unchecked Sendable {
             return
         }
         if stat == 2 { ignored.append(line); return respond("{}", 203, length) }   // STAT_MACHINE_ALARMED
+        if line.hasPrefix("(MSG") {
+            messages.append(line)
+            guard answersMessages else { return }
+            let text = line.dropFirst(4).prefix { $0 != ")" }
+            return respond(echoesMessages ? "{\"msg\":\"\(text)\"}" : "{}", 0, length)
+        }
         if line.hasPrefix("(") { return respond("{}", 0, length) }
         let words = line.split(separator: " ").map(String.init)
         let programEnd = words.contains("M30") || words.contains("M2")
