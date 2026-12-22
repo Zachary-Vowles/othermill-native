@@ -12,6 +12,8 @@ final class FakeMill: @unchecked Sendable {
     private var master: Int32 = -1
     private var slave: Int32 = -1
     private(set) var path = ""
+    var build = 72.73   // TINYG_FIRMWARE_BUILD in g2_legacy
+    var received: [String] = []
     private let queue = DispatchQueue(label: "fake-mill")
     private var source: DispatchSourceRead!
     private var rx: [UInt8] = []
@@ -65,7 +67,7 @@ final class FakeMill: @unchecked Sendable {
     func hitLimitSwitch() {
         queue.sync {
             motion += 1; stat = 11; spc = 0; shutdown = true
-            send(#"{"er":{"fb":100.19,"st":204,"msg":"Limit switch hit"}}"#)
+            send(#"{"er":{"fb":\#(build),"st":204,"msg":"Limit switch hit"}}"#)
         }
     }
 
@@ -110,9 +112,10 @@ final class FakeMill: @unchecked Sendable {
     }
 
     private func process(_ line: String, _ length: Int) {
+        received.append(line)
         if line.hasPrefix("{") {
             switch line {
-            case #"{"sys":null}"#: respond(#"{"sys":{"fb":100.19}}"#, 0, length)
+            case #"{"sys":null}"#: respond(#"{"sys":{"fb":\#(build)}}"#, 0, length)
             case #"{"sr":""}"#, #"{"sr":null}"#: respond("{\"sr\":\(json(values))}", 0, length)
             case #"{"qr":""}"#, #"{"qr":null}"#: respond(#"{"qr":28}"#, 0, length)
             case #"{"x":null}"#: respond(#"{"x":{"tn":0,"tm":145.6}}"#, 0, length)

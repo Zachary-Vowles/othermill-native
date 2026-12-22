@@ -438,6 +438,12 @@ public final class MachineController: @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: deadline)
     }
 
+    /// ARM firmware builds made for these mills: 72.73 is what vendor software
+    /// 1.2.3 installs and g2_legacy builds; 2.x installs 101.06.
+    static func isKnownOthermillBuild(_ fb: Double) -> Bool {
+        (100..<200).contains(fb) || abs(fb - 72.73) < 0.005
+    }
+
     /// Phase 2 — the full configuration cascade, only after identity is proven.
     private func runConfigurationCascade() {
         // Vendor binary ground truth (§1): the g2 template branch is used for
@@ -456,7 +462,7 @@ public final class MachineController: @unchecked Sendable {
         // non-AVR device with an unrecognized build skips BOTH writes.
         if machine.type != .avrFTDI {
             let fb = lock.withLock { _firmwareVersion }
-            if fb > 0, !(100..<200).contains(fb) {
+            if fb > 0, !Self.isKnownOthermillBuild(fb) {
                 initLines.removeAll { line in
                     line.contains("\"ja\"") || line.contains("\"mt\"")
                 }
@@ -979,11 +985,10 @@ public final class MachineController: @unchecked Sendable {
                 // Round 8 P1-5: the VID/PIDs we match (1D50:606D / 03EB:6124)
                 // are shared by stock TinyG v2 / g2core / Arduino Due. Before
                 // writing Bantam kinematics (ja=1000000, mt=600) warn loudly
-                // when the build number is outside any known Othermill
-                // firmware family: ARM g2core forks report fb ~100–199,
-                // TinyG-classic (V1) below 2. Motion on ARM is additionally
+                // when an ARM board's build is not a known Othermill build
+                // (see isKnownOthermillBuild). Motion on ARM is additionally
                 // blocked until real safety telemetry is seen (P0-4).
-                if machine.type != .avrFTDI, !(100..<200).contains(fb) {
+                if machine.type != .avrFTDI, !Self.isKnownOthermillBuild(fb) {
                     event("WARNING: firmware build \(fb) is not a known Othermill (g2) build — verify this device before running jobs")
                     log("unrecognized firmware build \(fb) — kinematics writes will be SKIPPED; verify this device manually", received: false)
                 }
