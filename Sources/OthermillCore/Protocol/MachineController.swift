@@ -124,6 +124,8 @@ public final class MachineController: @unchecked Sendable {
     private var streamFinished: ((Result<Void, Error>) -> Void)?
     private var pendingStreamCompletion: ((Result<Void, Error>) -> Void)?
     private var streamIdleWatchdog: DispatchWorkItem?
+    /// One status request per job, once the mill has answered every line.
+    private var tailStatusRequested = false
     private var totalStreamLines = 0
     private var sentStreamLines = 0
     private var pumpScheduled = false
@@ -797,8 +799,23 @@ public final class MachineController: @unchecked Sendable {
         guard let finished else { return }
         lock.lock()
         pendingStreamCompletion = finished
+        tailStatusRequested = false
         lock.unlock()
         armStreamIdleWatchdog()
+        requestTailStatusIfAnswered()
+    }
+
+    /// Reports sent before the mill read the job's last line say nothing about
+    /// that line's motion. Once every line is answered, ask for one report, so
+    /// a job that causes no further reports still completes promptly.
+    private func requestTailStatusIfAnswered() {
+        let ask = lock.withLock { () -> Bool in
+            guard pendingStreamCompletion != nil, !tailStatusRequested,
+                  flow.pendingBytes == 0 else { return false }
+            tailStatusRequested = true
+            return true
+        }
+        if ask { requestSR() }
     }
 
     /// (Re)arms the 45 s fallback. Every _status report received while the
@@ -955,6 +972,7 @@ public final class MachineController: @unchecked Sendable {
             log("ER \(st) \(msg)", received: true)
         }
         if shouldPump { pump() }
+        requestTailStatusIfAnswered()
     }
 
     /// Applies a `{"r":{…}}` response. Returns true when the flow-control
@@ -1267,9 +1285,11 @@ public final class MachineController: @unchecked Sendable {
         // (issue 9).
         let hasIdleWatchdog = lock.withLock { streamIdleWatchdog != nil }
         if !wasStreaming, hasIdleWatchdog {
-            if !snapshot.stat.isMoving, snapshot.stat != .hold {
+            // Unanswered lines may still start a move: this report is too old.
+            let answered = lock.withLock { flow.pendingBytes == 0 }
+            let bad = (snapshot.stat == .alarm || snapshot.stat == .shutdown)
+            if bad || (answered && !snapshot.stat.isMoving && snapshot.stat != .hold) {
                 if let finished = claimStreamIdleCompletion() {
-                    let bad = (snapshot.stat == .alarm || snapshot.stat == .shutdown)
                     // Round 11 P1-3: async — this runs on othermill.serial.read.
                     DispatchQueue.global().async {
                         finished(bad ? .failure(CoreError.safetyStop) : .success(()))
