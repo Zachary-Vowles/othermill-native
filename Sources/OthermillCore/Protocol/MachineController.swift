@@ -2078,7 +2078,8 @@ public final class MachineController: @unchecked Sendable {
     /// Atomically runs the FULL safety gate and, on success, records the
     /// operation — in ONE critical section, so a second rapid call can never
     /// slip between the gate and the claim before telemetry catches up
-    /// (issue 18). Re-claiming the same operation (chained jogs) is allowed.
+    /// (issue 18). Only jogs may re-claim (chained jogs): a second homing or
+    /// probe would queue its whole program behind the first.
     private func tryBeginOperation(_ op: ActiveOperation, requireHomed: Bool = true, watchdogTimeout: TimeInterval? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -2107,7 +2108,7 @@ public final class MachineController: @unchecked Sendable {
         if _flags.alarmed { throw CoreError.unsupported("machine is in alarm") }
         if !_limitsValid { throw CoreError.unsupported("machine travel _limits not loaded yet") }
         if streaming { throw CoreError.unsupported("job already streaming") }
-        if activeOperation != .none, activeOperation != op {
+        if activeOperation != .none, activeOperation != op || op != .jogging {
             throw CoreError.unsupported("operation \(activeOperation) is active")
         }
         activeOperation = op
