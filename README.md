@@ -24,7 +24,10 @@ Unsigned/ad-hoc build — on first launch, right-click → **Open**, or allow it
 
 ## Build from source
 
-Requirements: macOS 13+, Xcode Command Line Tools (Swift 5.9+).
+Requirements: macOS 13+ and Swift 5.9+. The app needs full Xcode: recent Command
+Line Tools lack the SwiftUI macro plugin, and the build stops with "plugin for
+module 'SwiftUIMacros' not found". If Xcode is installed but not selected, run
+`export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` first.
 
 ```bash
 git clone https://github.com/Zachary-Vowles/othermill-native.git

@@ -13,8 +13,8 @@ func usage() {
       \(prog) status --watch-spindle       Watch spindle state (spc/sps/stat) until Ctrl-C — issue #8 test
       \(prog) jog --axis <x|y|z> [--delta <mm>] [--target <mm>]   Single-step jog (safe, gated)
       \(prog) home                         Run the guided homing program
-      \(prog) probe [--start <mm>] [--dist <mm>] [--speed <mm/min>]  G38.2 Z-probe
-      \(prog) send --line '<json or gcode>'       Raw line (use with care)
+      \(prog) probe [--start <mm>] [--dist <mm>] [--speed <mm/min>]  G38.2 Z-probe (default: from -5 to the bottom of travel)
+      \(prog) send --line '<gcode>'               One G-code line (JSON is blocked)
       \(prog) monitor                      Connect and print everything until Ctrl-C
       \(prog) spindle <rpm|off>            M3 S<rpm> / M5
 
@@ -243,11 +243,13 @@ case "probe":
     guard let machine = try? findMachine() else { exit(1) }
     let c = makeController(machine)
     let startZRaw = arg("--start") ?? "-5"
-    let distRaw = arg("--dist") ?? "-100"
     let speedRaw = arg("--speed") ?? "100"
     guard let start = Double(startZRaw), start.isFinite,
-          let dist = Double(distRaw), dist.isFinite,
           let speed = Double(speedRaw), speed.isFinite else {
+        print("probe parameters must be finite numbers"); exit(1)
+    }
+    let requestedDist = arg("--dist").map { Double($0) ?? .nan }
+    if let requestedDist, !requestedDist.isFinite {
         print("probe parameters must be finite numbers"); exit(1)
     }
     DispatchQueue.global().async {
@@ -255,6 +257,9 @@ case "probe":
         installSignalHalt(c)
         let sleepActivity = beginSleepAssertion()
         defer { endSleepAssertion(sleepActivity) }
+        // By default, probe down to the end of this machine's own travel: a
+        // fixed distance is refused wherever Z is shorter than that.
+        let dist = requestedDist ?? (c.limits.min.z - start)
         print("probing Z from \(start) mm, dist \(dist), speed \(speed)…")
         c.probeZ(startZ: start, distance: dist, speed: speed) { result in
             switch result {

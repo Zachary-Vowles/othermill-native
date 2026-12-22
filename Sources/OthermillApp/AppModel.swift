@@ -87,21 +87,24 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            let snapshot = (self.connected, self.streaming, self.spindleRunning,
-                            self.probing, self.flags.idle, self.continuousJogActive)
-            let active = snapshot.0 &&
-                (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4 || snapshot.5)
-            guard active, let c = self.controller else { return }
-            // Round 10 P0-1: the halt also tears down host-side job state —
-            // clear the UI flags so a wake-up cannot silently resume into
-            // the (flushed) job.
-            self.streaming = false
-            self.spindleRunning = false
-            self.probing = false
-            self.continuousJogActive = false
-            self.updateSleepLock()
-            c.emergencyHaltSync()   // raw bytes on the wire before returning
+            // delivered on .main (see `queue:`), so this stays synchronous
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let snapshot = (self.connected, self.streaming, self.spindleRunning,
+                                self.probing, self.flags.idle, self.continuousJogActive)
+                let active = snapshot.0 &&
+                    (snapshot.1 || snapshot.2 || snapshot.3 || !snapshot.4 || snapshot.5)
+                guard active, let c = self.controller else { return }
+                // Round 10 P0-1: the halt also tears down host-side job state —
+                // clear the UI flags so a wake-up cannot silently resume into
+                // the (flushed) job.
+                self.streaming = false
+                self.spindleRunning = false
+                self.probing = false
+                self.continuousJogActive = false
+                self.updateSleepLock()
+                c.emergencyHaltSync()   // raw bytes on the wire before returning
+            }
         }
     }
 

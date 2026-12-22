@@ -44,12 +44,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // single synchronous halt (TerminateAfterLastWindowClosed routes
             // the close through it). An emergencyStop() here would zero
             // streaming/spindleRunning first and RACE the disconnect().
-            guard let self, let w = note.object as? NSWindow, w === self.trackedWindow else { return }
-            guard let model = self.model, model.connected else { return }
-            let active = model.streaming || model.spindleRunning || model.probing ||
-                !model.flags.idle || model.continuousJogActive
-            if active {
-                model.appendLog("-- window closing while a job is active — quitting halts the machine --", received: false)
+            guard let self, let w = note.object as? NSWindow else { return }
+            // delivered on .main (see `queue:`)
+            MainActor.assumeIsolated {
+                guard w === self.trackedWindow else { return }
+                guard let model = self.model, model.connected else { return }
+                let active = model.streaming || model.spindleRunning || model.probing ||
+                    !model.flags.idle || model.continuousJogActive
+                if active {
+                    model.appendLog("-- window closing while a job is active — quitting halts the machine --", received: false)
+                }
             }
         }
         NotificationCenter.default.addObserver(
