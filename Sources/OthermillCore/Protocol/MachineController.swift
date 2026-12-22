@@ -147,6 +147,11 @@ public final class MachineController: @unchecked Sendable {
     /// Round 10 P1-4: the requested start height — no-contact recovery
     /// retracts back here (machine coords) after a failed probe.
     private var probeStartHeight = 0.0
+    /// V1 only: the slow second probe is under way.
+    private var slowProbeStarted = false
+    /// V1 only: the vendor app never goes below this. The firmware's own
+    /// limit is lower (-70 in the published source).
+    private static let v1LowestZ = -65.5
     /// Host-side operation lock (issue 18): claimed SYNCHRONOUSLY with the
     /// safety gate so two rapid calls can never both pass before telemetry
     /// catches up (e.g. spindle-on while a probe is descending).
@@ -1079,7 +1084,9 @@ public final class MachineController: @unchecked Sendable {
         switch axisKey {
         case "x": _limits.min.x = mn; _limits.max.x = mx
         case "y": _limits.min.y = mn; _limits.max.y = mx
-        case "z": _limits.min.z = mn; _limits.max.z = mx
+        case "z":
+            _limits.min.z = machine.type == .avrFTDI ? max(mn, Self.v1LowestZ) : mn
+            _limits.max.z = mx
         default: break
         }
         seenLimitAxes.insert(axisKey)
@@ -1324,7 +1331,31 @@ public final class MachineController: @unchecked Sendable {
         updateFlags { $0.estop = (estp != 0) }
     }
 
+    /// On a V1 the first contact only finds the surface. Like the vendor app,
+    /// back off 0.8 mm and touch it again slowly; that second result counts.
+    /// Returns false when `prb` is already the result to report.
+    private func startSlowProbe(after prb: [String: Any]) -> Bool {
+        guard machine.type == .avrFTDI, (J.int(prb, "e") ?? 0) != 0,
+              let z = J.number(J.object(prb, "c") ?? prb, "z") else { return false }
+        let retract = 0.8, speed = 20.0
+        let lines: [String]? = lock.withLock {
+            guard probeCompletion != nil, !slowProbeStarted,
+                  (_limits.min.z ... _limits.max.z) ~= z else { return nil }
+            slowProbeStarted = true
+            let top = min(_limits.max.z, z + retract), bottom = max(_limits.min.z, z - retract)
+            guard top > bottom else { return nil }
+            armOperationWatchdog(.probing, timeout: 40)
+            return ["G21 G90", String(format: "G53 G0 Z%.3f", top)]
+                + templates.probeCycleStart(axis: "z", pos: bottom - top, speed: speed) + ["G90"]
+        }
+        guard let lines else { return false }
+        armProbeTimeout(20)
+        enqueue(lines.map { ($0, Self.classify($0)) })
+        return true
+    }
+
     private func processProbe(_ prb: [String: Any]) {
+        if startSlowProbe(after: prb) { return }
         lock.lock()
         let cb = probeCompletion
         probeCompletion = nil
@@ -1990,8 +2021,8 @@ public final class MachineController: @unchecked Sendable {
     }
 
     /// G38.2 Z-probe (§6.4): metric preamble, spindle off first, validated
-    /// parameters, G90 restored unconditionally. On V1 the slow second probe
-    /// is skipped (fast probe + retract only) — no dual-probe race (P0-6).
+    /// parameters, G90 restored unconditionally. A V1 probes a second time,
+    /// slowly, before the result is reported (see startSlowProbe).
     public func probeZ(startZ: Double, distance: Double = -100, speed: Double = 100,
                        completion: ((Result<Double, Error>) -> Void)? = nil) {
         guard isConnected else { completion?(.failure(CoreError.machineNotConnected)); return }
@@ -2044,14 +2075,25 @@ public final class MachineController: @unchecked Sendable {
         }
         probeTarget = MachinePosition(x: 0, y: 0, z: startZ + distance)
         probeStartHeight = startZ
+        slowProbeStarted = false
         haltEpoch &+= 1
         haltWork?.cancel()   // no stale M5 during a probe (round-3 P0-1)
         haltWork = nil
         lock.unlock()
+        lock.lock()
+        probeSettleWork?.cancel()        // a fresh probe never inherits a stale settle
+        probeSettleWork = nil
+        probeSettleCompletion = nil      // its cb is owned by the new probe now
+        probeGeneration &+= 1            // invalidate any in-flight settle loop
+        lock.unlock()
+        armProbeTimeout(probeTimeout)
+        enqueue(lines.map { ($0, Self.classify($0)) })
+    }
+
+    private func armProbeTimeout(_ timeout: TimeInterval) {
         // watchdog: a missed prb report must not leave the UI probing forever.
         // Round 10 P1-4: a timed-out probe may still be DESCENDING — feedhold
         // + flush + M5 via cancel() instead of silently unlocking motion.
-        let timeout = probeTimeout
         let wd = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -2066,13 +2108,8 @@ public final class MachineController: @unchecked Sendable {
         lock.lock()
         probeTimeoutWork?.cancel()
         probeTimeoutWork = wd
-        probeSettleWork?.cancel()        // a fresh probe never inherits a stale settle
-        probeSettleWork = nil
-        probeSettleCompletion = nil      // its cb is owned by the new probe now
-        probeGeneration &+= 1            // invalidate any in-flight settle loop
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: wd)
-        enqueue(lines.map { ($0, Self.classify($0)) })
     }
 
     /// Atomically runs the FULL safety gate and, on success, records the

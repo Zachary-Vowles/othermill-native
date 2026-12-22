@@ -28,20 +28,21 @@ final class MillScenarios: NSObject {
     func makeController(_ mill: FakeMill, serial: String = UUID().uuidString) -> MachineController {
         mills.append(mill)
         return MachineController(
-            machine: DiscoveredMachine(type: .armOpenMoko, controlPort: mill.path, dataPort: nil,
+            machine: DiscoveredMachine(type: mill.v1 ? .avrFTDI : .armOpenMoko, controlPort: mill.path, dataPort: nil,
                                        serialNumber: serial, productName: "Kwong Pastry Mill", locationID: 1),
             templates: try! NCTemplates())
     }
 
     func connect(_ controller: MachineController) -> Bool {
         controller.connect() && eventually(within: 10) {
-            !controller.flags.initializing && controller.limitsValid && controller.safetyTelemetrySeen
+            !controller.flags.initializing && controller.limitsValid &&
+                (controller.safetyTelemetrySeen || controller.machine.type == .avrFTDI)
         }
     }
 
     /// A connected mill and controller, homed unless told otherwise.
-    func connectedMill(homed: Bool = true) -> (FakeMill, MachineController) {
-        let mill = FakeMill(), controller = makeController(mill)
+    func connectedMill(homed: Bool = true, v1: Bool = false) -> (FakeMill, MachineController) {
+        let mill = FakeMill(v1: v1), controller = makeController(mill)
         if !connect(controller) { expect(false, "simulated mill initialises") }
         if homed {
             do { try controller.home() } catch { expect(false, "homing is accepted (\(error))") }

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import OthermillCore
 
-/// A simulated Type 2 mill on a pseudo-terminal, so the real MachineController
+/// A simulated mill (Type 2, or a V1) on a pseudo-terminal, so the real MachineController
 /// can be tested while connected. The behaviour follows Bantam's published g2
 /// firmware (github.com/bantamtools/g2_legacy); it is a model of that source,
 /// not a recording of real hardware.
@@ -25,10 +25,14 @@ final class FakeMill: @unchecked Sendable {
     /// cm.waiting_for_gcode_resume: set by `%`, cleared by M2/M30.
     var waitingForProgramEnd = false
     var moveSeconds = 1.0
+    /// Where each probe in turn touches; nil means it reaches the end without contact.
+    var contacts: [Double?] = []
+    let v1: Bool
     var executed: [String] = []
     var ignored: [String] = []
 
-    init() {
+    init(v1: Bool = false) {
+        self.v1 = v1
         var name = [CChar](repeating: 0, count: 256)
         Self.openLock.lock()
         let opened = openpty(&master, &slave, &name, nil, nil)
@@ -70,7 +74,9 @@ final class FakeMill: @unchecked Sendable {
     }
 
     private var values: [String: Int] {
-        ["stat": stat, "home": home, "safe": safe, "spc": spc, "momo": momo, "unit": 1, "estp": 0]
+        let common = ["stat": stat, "home": home, "momo": momo, "unit": 1]
+        // The V1 status report has no spindle, cover or e-stop fields.
+        return v1 ? common : common.merging(["safe": safe, "spc": spc, "estp": 0]) { $1 }
     }
 
     private func json(_ d: [String: Int]) -> String {
@@ -115,9 +121,10 @@ final class FakeMill: @unchecked Sendable {
             case #"{"sys":null}"#: respond(#"{"sys":{"fb":100.19}}"#, 0, length)
             case #"{"sr":""}"#, #"{"sr":null}"#: respond("{\"sr\":\(json(values))}", 0, length)
             case #"{"qr":""}"#, #"{"qr":null}"#: respond(#"{"qr":28}"#, 0, length)
+            case #"{"rx":""}"#: respond(#"{"rx":254}"#, 0, length)
             case #"{"x":null}"#: respond(#"{"x":{"tn":0,"tm":145.6}}"#, 0, length)
             case #"{"y":null}"#: respond(#"{"y":{"tn":0,"tm":119.1}}"#, 0, length)
-            case #"{"z":null}"#: respond(#"{"z":{"tn":-60.1,"tm":0}}"#, 0, length)
+            case #"{"z":null}"#: respond(v1 ? #"{"z":{"tn":-70,"tm":0}}"# : #"{"z":{"tn":-60.1,"tm":0}}"#, 0, length)
             case #"{"clear":null}"#: if stat == 2 { stat = 3 }; respond("{}", 0, length)
             default: respond("{}", 0, length)
             }
@@ -144,7 +151,8 @@ final class FakeMill: @unchecked Sendable {
             stat = 7
             finishMotion(after: 0.6) {
                 self.stat = 3
-                self.send(#"{"prb":{"e":1,"x":0,"y":0,"z":-20}}"#)
+                let contact = self.contacts.isEmpty ? -20 : self.contacts.removeFirst()
+                self.send("{\"prb\":{\"e\":\(contact == nil ? 0 : 1),\"x\":0,\"y\":0,\"z\":\(contact ?? -60)}}")
             }
         } else if words.contains("G0") || words.contains("G1") {
             momo = 1; stat = 5
