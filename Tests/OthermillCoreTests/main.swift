@@ -542,6 +542,9 @@ do {
     check(inchesPreserved.rejected.isEmpty, "G20 program with M30 at end accepted")
     check(abs(inchesPreserved.bounds.max.x - 50.8) < 1e-6, "mm NOT reset on M30 (bounds in mm: X2 in == 50.8 mm)")
 }
+print("== Connected controller (simulated mill) ==")
+for result in MillScenarios.runAll() { check(result.passed, result.name) }
+
 print("")
 if failures == 0 {
     print("ALL \(checks) CHECKS PASSED")

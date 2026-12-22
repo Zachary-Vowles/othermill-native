@@ -30,7 +30,7 @@ Requirements: macOS 13+, Xcode Command Line Tools (Swift 5.9+).
 git clone https://github.com/Zachary-Vowles/othermill-native.git
 cd othermill-native
 swift build                     # library + CLI + app
-swift run OthermillCoreTests    # 48-check protocol test suite (no hardware needed)
+swift run OthermillCoreTests    # protocol tests, some against a simulated mill (no hardware needed)
 ./make-app.sh release           # → Othermill.app
 open Othermill.app
 ```
@@ -81,7 +81,7 @@ Sources/OthermillCore/        protocol library
   Resources/Settings/*.json   default tools & laminates (see NOTICE.md)
 Sources/othermill-cli/        CLI
 Sources/OthermillApp/         SwiftUI app + SceneKit toolpath preview + pcb2gcode panel
-Tests/OthermillCoreTests/     48-check test runner
+Tests/OthermillCoreTests/     test runner; add simulated-mill tests in MillScenarios.swift
 make-app.sh                   app bundle builder (Info.plist + ad-hoc codesign)
 ```
 
