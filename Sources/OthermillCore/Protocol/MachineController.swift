@@ -94,6 +94,11 @@ public final class MachineController: @unchecked Sendable {
     /// Round 11 P1-4: bumped on every parsed sr — the probe settle requires
     /// a FRESH status report (post-retract) before declaring quiescence.
     private var srEpoch = 0
+    /// ARM firmware: after a `%` flush the mill skips every G-code line until
+    /// it reads an M2 or M30 (`cm.waiting_for_gcode_resume` in g2). JSON and
+    /// realtime characters still work, so skipped lines look accepted: they
+    /// return status 3. True while an M30 is still owed.
+    private var programEndOwed = false
 
     /// Round 11 P0-3: the single empty-planner threshold used by EVERY
     /// Hold-exit path (runHaltSteps, disconnect, emergencyHaltSync,
@@ -324,7 +329,7 @@ public final class MachineController: @unchecked Sendable {
         if machine.type == .avrFTDI {
             sendLineRaw("{\"qf\":\"\"}\n")
         } else {
-            sendLineRaw("%\n")
+            sendPlannerFlush()
         }
         Thread.sleep(forTimeInterval: 0.15)   // let the planner flush land
         // Round 10 P0-2: quit/Ctrl-C get the SAME Hold-exit + M5 + spindle
@@ -352,6 +357,7 @@ public final class MachineController: @unchecked Sendable {
                 if empty { sendLineRaw("~\n"); break }
             }
         }
+        sendOwedProgramEnd()
         sendLineRaw("M5\n")
         if machine.type == .avrFTDI { sendInit("rx") }
         for _ in 0..<2 {                      // bounded verify (≤0.6 s)
@@ -467,6 +473,8 @@ public final class MachineController: @unchecked Sendable {
         // Round 12 P2-1: refreshLines LAST — the {"qr":""} probe lands when
         // the host queue is empty, so observedMaxQR calibrates the real
         // planner pool size during init (24/28/32-slot builds).
+        // The last session ended with a flush (see programEndOwed).
+        if machine.type != .avrFTDI { initLines.append("M30") }
         initLines.append("G21 G90")              // Round 9 P0-6: assert metric+absolute at connect
         initLines += templates.requestSettings
         initLines += refreshLines
@@ -479,6 +487,7 @@ public final class MachineController: @unchecked Sendable {
 
         lock.lock()
         pendingInitLines = initLines.count - qrProbeCount
+        programEndOwed = false   // the cascade carries its own M30
         queuedSettingsLines = true
         initPhase = .runningCascade
         lock.unlock()
@@ -595,6 +604,10 @@ public final class MachineController: @unchecked Sendable {
         }
         guard !filtered.isEmpty else { return }
         lock.lock()
+        if programEndOwed, filtered.contains(where: { $0.1 == .gcode || $0.1 == .motion }) {
+            programEndOwed = false
+            filtered.insert(("M30", .gcode), at: 0)
+        }
         queue.append(contentsOf: filtered)
         lock.unlock()
         pump()
@@ -628,6 +641,11 @@ public final class MachineController: @unchecked Sendable {
         program.append("M5")   // never leave the spindle spinning after a job
         program.append("G90")
         program.append("G21")
+
+        if programEndOwed {
+            programEndOwed = false
+            program.insert("M30", at: 0)
+        }
 
         streaming = true
         streamFinished = completion
@@ -1504,7 +1522,7 @@ public final class MachineController: @unchecked Sendable {
         if machine.type == .avrFTDI {
             _ = sendLineRaw("{\"qf\":\"\"}\n")       // planner flush
         } else {
-            _ = sendLineRaw("%\n")
+            sendPlannerFlush()
         }
         Thread.sleep(forTimeInterval: 0.15)
         // Exit Hold ONLY on a fresh qr confirming an empty planner.
@@ -1523,6 +1541,7 @@ public final class MachineController: @unchecked Sendable {
                 break
             }
         }
+        sendOwedProgramEnd()
         _ = sendLineRaw("M5\n")                      // executes (not in Hold)
         Thread.sleep(forTimeInterval: 0.1)
         _ = sendLineRaw("M5\n")                      // belt-and-braces pulse
@@ -1542,6 +1561,8 @@ public final class MachineController: @unchecked Sendable {
         guard !f.interlock else { throw CoreError.interlockOpen }
         guard !f.estop else { throw CoreError.estopActive }
         sendLineRaw("{\"clear\":null}\n")
+        // An alarmed mill refuses G-code, including the M30 the halt sent.
+        if machine.type != .avrFTDI { lock.withLock { programEndOwed = true } }
         // Round 11 P1-5 / Round 12 P1-2: the alarm corrupted step coordinates
         // — motion stays locked until a fresh homing cycle.
         updateFlags { $0.homed = false }
@@ -1602,7 +1623,7 @@ public final class MachineController: @unchecked Sendable {
             if self.machine.type == .avrFTDI {
                 self.sendLineRaw("{\"qf\":\"\"}\n")   // AVR: JSON queue flush
             } else {
-                self.sendLineRaw("%\n")               // ARM: real-time queue-flush char
+                self.sendPlannerFlush()               // ARM: real-time queue-flush char
             }
             self.runHaltSteps(epoch: epoch, wantsRetract: retractZ,
                               safetyStop: safetyStop)
@@ -1749,6 +1770,7 @@ public final class MachineController: @unchecked Sendable {
         // Round 10 P0-2: the FIRST M5 goes here — AFTER the Hold exit, so it
         // cannot consume a planner slot while in Hold (self-deadlocking the
         // qr poll) and cannot be swept by the earlier flush (issue 8).
+        sendOwedProgramEnd()
         _ = sendLineRaw("M5\n")
         if machine.type == .avrFTDI { sendInit("rx") }
 
@@ -1808,6 +1830,22 @@ public final class MachineController: @unchecked Sendable {
         // and a synchronous completion calling disconnect() would starve
         // sr/qr delivery during the halt.
         if wasStreaming { DispatchQueue.global().async { finished?(.failure(reason)) } }
+    }
+
+    /// Planner flush on ARM (`%`). See `programEndOwed`.
+    private func sendPlannerFlush() {
+        lock.withLock { programEndOwed = true }
+        sendLineRaw("%\n")
+    }
+
+    /// Sends the M30 a flush made necessary, so the raw lines after it run.
+    /// Call it once the flush has landed: the flush discards unread input.
+    private func sendOwedProgramEnd() {
+        let owed = lock.withLock { () -> Bool in
+            defer { programEndOwed = false }
+            return programEndOwed
+        }
+        if owed { sendLineRaw("M30\n") }
     }
 
     @discardableResult
@@ -2233,7 +2271,7 @@ public final class MachineController: @unchecked Sendable {
                 self.sendLineRaw("{\"qf\":\"\"}\n")
                 self.sendInit("rx")   // Round 10 P2-2: resync the char window
             } else {
-                self.sendLineRaw("%\n")
+                self.sendPlannerFlush()
             }
             // Wait to leave Run, then resume ONLY when it is safe and
             // actually needed (in Hold, nothing streaming, no safety trip,
