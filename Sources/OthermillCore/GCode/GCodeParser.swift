@@ -378,6 +378,26 @@ public enum GCodeParser {
                     // angles (atan2 ±π) made abs(a1-a0) read 2π for a
                     // start==end arc and collapsed the sweep.
                     let full = simd_length(SIMD2<Double>(pos.x - target.x, pos.y - target.y)) < 1e-6
+                    // Rounding can close an arc that was open in the file. A
+                    // nearly complete circle may close; a tiny arc must not
+                    // become a full circle.
+                    if full {
+                        func lost(_ axis: Character) -> Double {
+                            canonical.first { $0.letter == axis }.map { scale($0.original - $0.value) } ?? 0
+                        }
+                        let dx = lost("X"), dy = lost("Y")
+                        if dx != 0 || dy != 0 {
+                            let written = atan2(target.y + dy - center.y, target.x + dx - center.x)
+                            var turn = (m == 2 ? a0 - written : written - a0)
+                                .truncatingRemainder(dividingBy: 2 * .pi)
+                            if turn < 0 { turn += 2 * .pi }
+                            if turn < .pi {
+                                p.rejected.append((idx, String(t.prefix(120)),
+                                                   "arc shorter than 0.0001 — it would be sent as a full circle"))
+                                continue
+                            }
+                        }
+                    }
                     if m == 2 && (a1 > a0 || full) { a1 -= 2 * .pi }      // CW
                     if m == 3 && (a1 < a0 || full) { a1 += 2 * .pi }      // CCW
                     let sweep = full ? 2 * .pi : abs(a1 - a0)
@@ -451,7 +471,21 @@ public enum GCodeParser {
 
     struct LexWord {
         let letter: Character
+        /// What the mill receives, so what is validated and previewed: words
+        /// are sent with four decimals, and `value` is already rounded to that.
         let value: Double
+        /// The number as written in the file.
+        let original: Double
+
+        init(letter: Character, value: Double) {
+            self.letter = letter
+            original = value
+            // G, M and N are codes: rounding could turn G1.00001 into a valid G1
+            let rounded = "GMN".contains(letter) || abs(value) >= 1e11
+                ? value : (value * 10_000).rounded() / 10_000
+            self.value = rounded == 0 ? 0.0 : rounded   // no -0
+        }
+
         var wireString: String {
             let v = (value == 0 || value == -0.0) ? 0.0 : value   // normalize -0
             if v == v.rounded(.towardZero) && abs(v) < 1e15 {

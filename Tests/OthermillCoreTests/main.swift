@@ -542,6 +542,23 @@ do {
     check(inchesPreserved.rejected.isEmpty, "G20 program with M30 at end accepted")
     check(abs(inchesPreserved.bounds.max.x - 50.8) < 1e-6, "mm NOT reset on M30 (bounds in mm: X2 in == 50.8 mm)")
 }
+print("== Arcs are checked as sent ==")
+do {
+    let start = "G21 G90\nG0 X10 Y10\nG1 F300\n"
+    // centre (15, 10): G2 heads for +Y first, G3 for -Y
+    let tiny = GCodeParser.parse(start + "G2 X10 Y10.00004 I5 J0")
+    check(tiny.rejected.count == 1, "an arc too short to send is rejected, not sent as a full circle")
+    check(!tiny.streamableLines.contains { $0.hasPrefix("G2 ") }, "the too-short arc never reaches the wire")
+    let nearlyClosed = GCodeParser.parse(start + "G3 X10 Y10.00004 I5 J0")
+    check(nearlyClosed.rejected.isEmpty, "a nearly complete circle is accepted")
+    check(abs(nearlyClosed.bounds.max.x - 20) < 1e-6, "a nearly complete circle is previewed as the circle that is sent")
+    let circle = GCodeParser.parse(start + "G2 X10 Y10 I5 J0")
+    check(circle.rejected.isEmpty && abs(circle.bounds.max.x - 20) < 1e-6, "a full circle still works")
+    let small = GCodeParser.parse(start + "G2 X10 Y10.0002 I5 J0")
+    check(small.rejected.isEmpty && small.bounds.max.x < 10.01, "a small arc that survives rounding is still a small arc")
+    check(!GCodeParser.parse("G1.00001 X0 Y0 Z0 F300").rejected.isEmpty, "rounding does not make a fractional G-code valid")
+}
+
 print("== Connected controller (simulated mill) ==")
 for result in MillScenarios.runAll() { check(result.passed, result.name) }
 
